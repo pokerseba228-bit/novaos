@@ -17,7 +17,11 @@ if not component or not computer then
 end
 -- Событийная система OpenOS. Внутри OpenOS компьютер.pullSignal до клавиатуры
 -- не доходит: сигналы раздаёт планировщик OpenOS, и ввод надо брать через
--- event.pull. В машинном окружении require нет - остаётся pullSignal.
+-- event.pull. ВАЖНО: OpenOS переименовывает сырые сигналы машины
+-- ("keyDown" -> "key_down"), поэтому имя события НЕ фильтруем вовсе -
+-- берём любое событие и проверяем оба варианта сами (иначе ввод навсегда
+-- зависает на вопросе Install? и выглядит как "клавиатура не работает").
+-- В машинном окружении require нет - остаётся pullSignal (имена сырые).
 local EVENT
 if type(require) == "function" then
   local okE, e = pcall(require, "event")
@@ -136,14 +140,19 @@ local line = {}
 while true do
   local sig, _, ch, code
   if EVENT then
-    -- внутри OpenOS: ввод только через event.pull
+    -- внутри OpenOS: имя события не фильтруем - OpenOS переименовывает
+    -- "keyDown" в "key_down"; проверяем оба варианта (и Ctrl+C)
     repeat
-      sig, _, ch, code = EVENT.pull(5, "keyDown")
-    until sig == "keyDown"
+      sig, _, ch, code = EVENT.pull(5)
+    until sig == "keyDown" or sig == "key_down" or sig == "interrupted"
   else
     sig, _, ch, code = computer.pullSignal()
   end
-  if sig == "keyDown" then
+  if sig == "interrupted" then
+    say("Cancelled (Ctrl+C).", 0xd95543)
+    return
+  end
+  if sig == "keyDown" or sig == "key_down" then
     if ch and ch >= 32 and ch < 127 then
       line[#line + 1] = string.char(ch)
       -- эхо ввода: на отдельной строке под вопросом (row gy), чтобы
