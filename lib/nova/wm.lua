@@ -5,7 +5,9 @@ local wm = {
   nextId = 1,
   focused = nil,
   menuOpen = false,
-  cursor = { x = 40, y = 12, visible = true },
+  -- курсор мыши НЕ рисуем: в игре курсор и так есть; координаты храним
+  -- числами для драгов, чтобы композитор не падал на строках
+  cursor = { x = 1, y = 1, visible = false },
   frameDirty = true, -- кадр изменился: нужна перерисовка (compose+flush)
   pendingFlush = false, -- кадр скомпонован, но не докоммичен на экран
   drag = nil,    -- {win=, dx=, dy=}
@@ -344,7 +346,7 @@ function wm.compose()
   wm.drawTaskbar(scr, sw, sh)
   -- меню "Пуск"
   if wm.menuOpen then wm.drawMenu(scr) end
-  -- курсор (поверх всего)
+  -- курсор (поверх всего): не рисуем - в игре курсор есть сам
   if wm.cursor.visible then
     scr:put(wm.cursor.x, wm.cursor.y, getCursorGlyph(), T.accentTx, T.accent)
   end
@@ -416,7 +418,7 @@ function wm.drawTaskbar(scr, sw, sh)
       win.tbX = nil
     end
   end
-  -- RAM и часы
+  -- RAM (СВОБОДНАЯ память) и часы
   local free = math.floor(computer.freeMemory() / 1024)
   local ramStr = free .. "K"
   scr:put(sw - 6 - U.len(ramStr), y, ramStr, T.panelTx, T.panel)
@@ -461,6 +463,12 @@ end
 function wm.mouse(typ, x, y, button, player)
   local d = V.main
   if not d then return end
+  -- защита: координаты обязаны быть числами (адрес экрана отброшен в
+  -- drv_input, но на всякий случай не даём строкам попасть в геометрию -
+  -- раньше строковый адрес курсора ломал композитор и экран "замерзал")
+  x = tonumber(x) or 1
+  y = tonumber(y) or 1
+  button = tonumber(button) or 0
   wm.frameDirty = true -- курсор/меню/окна могли измениться
   wm.cursor.x = x
   wm.cursor.y = y
@@ -568,9 +576,6 @@ function wm.mouse(typ, x, y, button, player)
     end
   elseif typ == "drop" then
     if wm.drag then
-      if not wm.drag.moved then
-        -- это был клик без переноса: уже обработан в touch
-      end
       wm.drag = nil
     end
   end
