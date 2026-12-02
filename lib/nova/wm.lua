@@ -77,21 +77,26 @@ function wm.needsFrame()
 end
 
 -- ---------- Окна ----------
+-- Геометрия окна:
+--   win.w x win.h  - ВНУТРЕННИЕ размеры (canvas приложений, как раньше);
+--   win.fw = w+2, win.fh = h+1 - внешние размеры с тонкой рамкой.
+-- Рамка рисуется ВОКРУГ контента (не перекрывает его): колонка слева/справа
+-- и строка снизу добавляются к canvas, поэтому приложения со своими
+-- статусными строками (терминал, редактор, файлы) ничего не теряют.
 function wm.createWindow(opts)
   opts = opts or {}
   local d = V.main
   local sw, sh = (d and d.w) or 80, (d and d.h) or 25
-  local w = math.min(opts.w or 60, sw - 4)
-  local h = math.min(opts.h or 16, sh - wm.taskbarH - 4)
+  local w = math.min(opts.w or 60, sw - 6)
+  local h = math.min(opts.h or 16, sh - wm.taskbarH - 5)
   local n = #wm.windows
   local x = opts.x or math.max(2, 2 + (n % 6) * 4)
   local y = opts.y or math.max(2, 2 + (n % 6) * 2)
-  if x + w > sw then x = math.max(1, sw - w - 1) end
-  if y + h > sh - wm.taskbarH then y = math.max(1, sh - wm.taskbarH - h - 1) end
   local win = {
     id = wm.nextId,
     title = opts.title or "window",
     x = x, y = y, w = w, h = h,
+    fw = w + 2, fh = h + 1, -- внешние размеры: рамка +2 колонки, +1 строка
     proc = NV.kern.self(),
     app = opts.app,
     status = nil,
@@ -99,6 +104,11 @@ function wm.createWindow(opts)
     dead = false,
     canvas = V.newCanvas(w, h),
   }
+  if x + win.fw > sw then x = math.max(1, sw - win.fw) end
+  if y + win.fh > sh - wm.taskbarH then
+    y = math.max(1, sh - wm.taskbarH - win.fh)
+  end
+  win.x, win.y = x, y
   wm.nextId = wm.nextId + 1
   wm.windows[#wm.windows + 1] = win
   wm.byId[win.id] = win
@@ -156,15 +166,15 @@ function wm.focus(win)
   wm.frameDirty = true
 end
 
--- Верхнее окно в точке. ВАЖНО: включает и строку ТЕНИ (y == w.y + w.h):
--- тень визуально часть окна, и клик в неё не должен "проваливаться"
--- на рабочий стол (раньше под тенью запускались иконки - выглядело как
--- "клики сквозь окно").
+-- Верхнее окно в точке. ВАЖНО: включает и нижнюю строку РАМКИ
+-- (y == w.y + w.fh - 1): рамка визуально часть окна, и клик в неё не
+-- должен "проваливаться" на рабочий стол (раньше под тенью/рамкой
+-- запускались иконки - выглядело как "клики сквозь окно").
 function wm.topAt(x, y)
   for i = #wm.windows, 1, -1 do
     local w = wm.windows[i]
-    if x >= w.x and x < w.x + w.w
-      and y >= w.y and y <= w.y + w.h then
+    if x >= w.x and x < w.x + w.fw
+      and y >= w.y and y < w.y + w.fh then
       return w
     end
   end
@@ -337,7 +347,7 @@ function wm.compose()
   -- водяной знак (версия - из NV.version, не дублируем вручную)
   scr:put(2, 2, U.sub("NovaOS " .. tostring(NV.version or "1.0.0"), 1, sw),
     T.desktopTx, T.desktop)
-  -- иконки приложений (2 колонки)
+  -- иконки приложений (2 колонки): рамка стальная, значок - янтарный
   local iy = 4
   for i, app in ipairs(wm.apps) do
     if app.icon ~= false then
@@ -346,8 +356,10 @@ function wm.compose()
       local label = NV.loc.t(app.key or app.name)
       local lw = math.max(8, U.len(label) + 2)
       scr:put(col, rowY, "+" .. ("="):rep(lw) .. "+", T.panelTx, T.desktop)
-      scr:put(col, rowY + 1, "| " .. U.sub(app.icon .. " " .. label, 1, lw - 2) .. " |",
-        T.panelTx, T.desktop)
+      scr:put(col, rowY + 1, "| ", T.panelTx, T.desktop)
+      scr:put(col + 2, rowY + 1, app.icon, T.accent, T.desktop)
+      scr:put(col + 3, rowY + 1, " " ..
+        padEnd(U.sub(label, 1, lw - 5), lw - 4) .. " |", T.panelTx, T.desktop)
       scr:put(col, rowY + 2, "+" .. ("="):rep(lw) .. "+", T.panelTx, T.desktop)
     end
   end
@@ -378,41 +390,42 @@ function wm.drawWindow(scr, win)
   local focused = (wm.focused == win)
   local tbg = focused and T.titleAct or T.titleIna
   local tfg = focused and T.titleActT or T.titleInaT
-  local x, y, w, h = win.x, win.y, win.w, win.h
-  -- тень
-  scr:put(x + 1, y + h, (" "):rep(w + 1), T.panelTx, T.shadow)
-  for i = 1, 1 do
-    local row = scr.rows[y + h]
-    if row then row[#row + 1] = { x = x + w, s = " ", fg = T.panelTx, bg = T.shadow } end
-  end
-  -- заголовок
-  local title = U.sub(win.title, 1, w - 7)
-  local pad = w - U.len(title) - 6
+  local bcol = focused and T.borderAct or T.border
+  local x, y = win.x, win.y
+  local fw, fh = win.fw, win.fh
+  -- заголовок (ширина = внешняя)
+  local title = U.sub(win.title, 1, fw - 7)
+  local pad = fw - U.len(title) - 6
   scr:put(x, y, " " .. title .. (" "):rep(math.max(0, pad)) .. "  ", tfg, tbg)
-  scr:put(x + w - 4, y, " ", tfg, tbg)
-  scr:put(x + w - 3, y, "[x]", T.titleActT, T.err)
-  -- содержимое: копия canvas окна
+  scr:put(x + fw - 4, y, " ", tfg, tbg)
+  scr:put(x + fw - 3, y, "[x]", T.titleActT, T.err)
+  -- содержимое: копия canvas окна во внутреннюю область (x+1..x+fw-2)
   for ry = 1, win.h - 1 do
     local row = win.canvas.rows[ry]
+    local target = scr.rows[y + ry]
+    if not target then target = {}; scr.rows[y + ry] = target end
     if row then
-      local target = scr.rows[y + ry]
-      if not target then target = {}; scr.rows[y + ry] = target end
       for _, seg in ipairs(row) do
-        target[#target + 1] = { x = win.x + seg.x - 1, s = seg.s,
+        target[#target + 1] = { x = x + seg.x, s = seg.s,
           fg = seg.fg, bg = seg.bg }
       end
     else
       -- пустые строки окна = фон содержимого
-      local target = scr.rows[y + ry]
-      if not target then target = {}; scr.rows[y + ry] = target end
-      target[#target + 1] = { x = x + 1, s = (" "):rep(w - 2),
+      target[#target + 1] = { x = x + 1, s = (" "):rep(win.w),
         fg = T.contentTx, bg = T.content }
     end
   end
-  -- статусная строка
+  -- тонкая рамка: боковые стороны и низ (верх - строка заголовка).
+  -- Рамка добавляется ВОКРУГ canvas и контент не перекрывает.
+  for ry = y + 1, y + fh - 2 do
+    scr:put(x, ry, " ", T.panelTx, bcol)
+    scr:put(x + fw - 1, ry, " ", T.panelTx, bcol)
+  end
+  scr:put(x, y + fh - 1, (" "):rep(fw), T.panelTx, bcol)
+  -- статусная строка поверх нижней стороны рамки
   if win.status then
-    scr:put(x + 1, y + h - 1, U.sub(win.status, 1, w - 2),
-      T.dimTx, T.content)
+    scr:put(x + 1, y + fh - 1, U.sub(win.status, 1, fw - 2),
+      T.dimTx, bcol)
   end
 end
 
@@ -498,7 +511,7 @@ function wm.mouse(typ, x, y, button, player)
   if typ == "touch" then
     -- ПОРЯДОК ОБРАБОТКИ КЛИКА (сверху вниз по z-порядку):
     -- таскбар -> меню "Пуск" (открыто поверх всего) -> окна (вместе с
-    -- тенью) -> иконки стола -> пусто. Раньше иконки проверялись ПЕРВЫМИ,
+    -- рамкой) -> иконки стола -> пусто. Раньше иконки проверялись ПЕРВЫМИ,
     -- а меню/иконки могли не закрываться: клик по иконке/таскбару не доходил
     -- до блока закрытия меню, меню оставалось висеть поверх окон и ловило
     -- их клики - выглядело как "нажатия сквозь окна".
@@ -553,26 +566,26 @@ function wm.mouse(typ, x, y, button, player)
       -- клик вне меню: закрыть и обработать точку дальше (окно/иконка)
       wm.menuOpen = false
     end
-    -- 3) окна (topAt включает строку тени - клик в неё не проваливается)
+    -- 3) окна (topAt включает нижнюю строку рамки - не проваливается)
     local hit = wm.topAt(x, y)
     if hit then
       wm.focus(hit)
       if y == hit.y then
-        -- заголовок
-        if x >= hit.x + hit.w - 3 then
+        -- заголовок: [x] у правого края внешней ширины
+        if x >= hit.x + hit.fw - 4 then
           NV.drv_snd.sfx("close")
           wm.close(hit)
         else
           wm.drag = { win = hit, dx = x - hit.x, dy = y - hit.y, moved = false }
         end
         return
-      elseif y <= hit.y + hit.h - 1 then
-        local cx = x - hit.x + 1 -- координаты canvas окна (колонка 1 = левый край)
-        local cy = y - hit.y
+      elseif y <= hit.y + hit.fh - 2 then
+        local cx = x - hit.x   -- координаты canvas окна (колонка 1 = левый
+        local cy = y - hit.y   -- край внутреннего поля, рамка добавляется снаружи)
         if hit.onMouse then pcall(hit.onMouse, hit, typ, cx, cy, button) end
         return
       else
-        return -- строка тени: поглощаем, на стол не пропускаем
+        return -- нижняя сторона рамки: поглощаем, на стол не пропускаем
       end
     end
     -- 4) иконки рабочего стола. Зона клика = ровно нарисованная рамка
@@ -598,8 +611,8 @@ function wm.mouse(typ, x, y, button, player)
       local d2 = V.main
       local nx = x - wm.drag.dx
       local ny = y - wm.drag.dy
-      nx = math.max(1, math.min(nx, d2.w - win.w))
-      ny = math.max(1, math.min(ny, d2.h - wm.taskbarH - win.h))
+      nx = math.max(1, math.min(nx, d2.w - win.fw))
+      ny = math.max(1, math.min(ny, d2.h - wm.taskbarH - win.fh))
       if nx ~= win.x or ny ~= win.y then
         win.x, win.y = nx, ny
         wm.drag.moved = true
