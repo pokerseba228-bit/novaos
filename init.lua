@@ -5,13 +5,51 @@ _G.NV = NV
 NV.version = "1.0.0"
 
 -- ---------- Загрузка библиотек (без vfs, через component) ----------
-local bootAddr = nil
-pcall(function() bootAddr = computer.getBootAddress() end)
 local function fsProxy(addr)
   local ok, p = pcall(component.proxy, addr)
   if ok then return p end
 end
-local sys = bootAddr and fsProxy(bootAddr)
+
+-- ВЫБОР СИСТЕМНОГО ДИСКА. Адрес загрузки - только подсказка: реальный
+-- диск выбирается по наличию дерева NovaOS (/lib/nova/utf8.lua +
+-- /etc/nova/version). Раньше брали getBootAddress без проверки - после
+-- жёстких перезагрузок/переткания дисков init.lua мог открыть чужой
+-- диск и упасть с "missing lib utf8" (синий экран).
+local function isNovaDisk(p)
+  if not p or not p.exists then return false end
+  local ok1, a = pcall(p.exists, "/lib/nova/utf8.lua")
+  local ok2, b = pcall(p.exists, "/etc/nova/version")
+  return ok1 and a == true and ok2 and b == true
+end
+
+local bootAddr = nil
+for a in component.list("eeprom") do
+  local p = fsProxy(a)
+  if p and p.getData then
+    local ok, d = pcall(p.getData)
+    -- в data может быть и URL netboot'а - годится только hex-адрес диска
+    if ok and type(d) == "string" and d:match("^%x%x") then bootAddr = d end
+  end
+end
+if not bootAddr then
+  pcall(function() bootAddr = computer.getBootAddress() end)
+end
+
+local sys = bootAddr and fsProxy(bootAddr) or nil
+if sys and not isNovaDisk(sys) then sys = nil end
+if not sys then
+  local best, bestCap
+  for a in component.list("filesystem") do
+    local p = fsProxy(a)
+    if p and isNovaDisk(p) then
+      local ok, cap = pcall(p.spaceTotal)
+      cap = (ok and cap) or 0
+      if not best or cap > bestCap then best, bestCap, bootAddr = p, cap, a end
+    end
+  end
+  sys = best
+end
+if not sys and bootAddr then sys = fsProxy(bootAddr) end
 if not sys then
   for a in component.list("filesystem") do
     local p = fsProxy(a)
@@ -195,10 +233,19 @@ while true do
     NV.ev.pump(0.05)
     NV.kern.fireTimers()
     NV.kern.step()
-    NV.wm.compose()
-    if not NV.drv_gpu.screen.flush(NV.drv_gpu.main, 240) then
-      -- не успели: дорисуем в следующем цикле
-      errCount = 0
+    -- Перерисовка ТОЛЬКО при изменениях: полный compose+flush каждые
+    -- 50мс на настоящем T3 CPU съедал бюджет машины - интерфейс
+    -- выглядел замёрзшим, ввод отвечал с задержкой в секунды.
+    if NV.wm.pendingFlush or NV.wm.needsFrame() then
+      if NV.wm.needsFrame() then
+        NV.wm.frameDirty = false
+        NV.wm.compose()
+      end
+      if not NV.drv_gpu.screen.flush(NV.drv_gpu.main, 240) then
+        NV.wm.pendingFlush = true
+      else
+        NV.wm.pendingFlush = false
+      end
     end
     errCount = 0
   end)

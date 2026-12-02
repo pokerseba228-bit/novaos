@@ -208,6 +208,38 @@ local function mkdirs(path)
     end
   end
 end
+-- ВАЖНО: у файлового прокси OC есть лимит на размер одной записи write().
+-- Крупный файл одним fs.write() терялся (файл обрезан/пуст) - потом ОС
+-- не грузилась с "missing lib utf8". Пишем кусками по 2048 и проверяем
+-- размер результата.
+local function writeFile(path, data)
+  mkdirs(path)
+  local h = fs.open(path, "wb")
+  if not h then return false, "open failed: " .. path end
+  local sent = 0
+  while sent < #data do
+    local n = math.min(2048, #data - sent)
+    -- граница куска валидна, только если СЛЕДУЮЩИЙ байт - начало
+    -- символа UTF-8 (ASCII или lead-байт), иначе символ разрезан
+    while n > 1 do
+      local nb = data:byte(sent + n + 1)
+      if not nb or nb < 0x80 or nb >= 0xC0 then break end
+      n = n - 1
+    end
+    local ok, werr = fs.write(h, data:sub(sent + 1, sent + n))
+    if not ok then
+      fs.close(h)
+      return false, "write failed " .. path .. ": " .. tostring(werr)
+    end
+    sent = sent + n
+  end
+  fs.close(h)
+  local sz = tonumber(fs.size(path)) or 0
+  if sz ~= #data then
+    return false, "size mismatch " .. path .. ": " .. sz .. "/" .. #data
+  end
+  return true
+end
 local count = 0
 for i, p in ipairs(fileList) do
   local data, ferr = fetch(p)
@@ -215,25 +247,23 @@ for i, p in ipairs(fileList) do
     say("ERROR: " .. p .. ": " .. tostring(ferr), 0xd95543)
     return
   end
-  mkdirs(p)
-  local h = fs.open(p, "wb")
-  if h then
-    fs.write(h, data)
-    fs.close(h)
-    count = count + 1
-    if count % 15 == 0 then
-      say(string.format("%d/%d files...", count, #fileList))
-    end
+  local ok2, werr = writeFile(p, data)
+  if not ok2 then
+    say("ERROR: " .. tostring(werr), 0xd95543)
+    return
+  end
+  count = count + 1
+  if count % 15 == 0 then
+    say(string.format("%d/%d files...", count, #fileList))
   end
 end
-say("Written " .. count .. " files")
+say("Written " .. count .. " files (verified)")
 
 -- конфиги
 local function sstr(s) return "s" .. #s .. ":" .. s end
 local function wf(path, data)
-  mkdirs(path)
-  local h = fs.open(path, "wb")
-  if h then fs.write(h, data); fs.close(h) end
+  local ok, err = writeFile(path, data)
+  if not ok then error("bootstrap: " .. tostring(err)) end
 end
 wf("/etc/nova/update.cfg",
   "t2:" .. sstr("url") .. sstr(BASE_URL) .. sstr("channel") .. sstr("stable"))
