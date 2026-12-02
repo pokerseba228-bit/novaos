@@ -95,13 +95,28 @@ function drv_input.install()
   -- touch(x, y, ...) и в координату x попадала строка-адрес: все сравнения
   -- координат падали ("attempt to compare string with number"), pcall в
   -- ev.dispatch молча глотал ошибки - мышь выглядела полностью мёртвой.
+  -- ВТОРАЯ ЛОВУШКА (клики "сквозь окна" при двух мониторах): при втором
+  -- экране-панели OC шлёт touch с его адресом и его координатами. Драйвер
+  -- раньше выбрасывал адрес - и клик по ПАНЕЛИ рисовался как клик по тем же
+  -- координатам ГЛАВНОГО экрана: окна открывались/закрывались "сами".
+  -- События не с главного экрана отбрасываем (панель информационная).
+  local function fromMainScreen(screenAddr)
+    local g = NV.drv_gpu
+    -- у дисплея .addr - адрес GPU, а touch/drag/drop несут адрес ЭКРАНА
+    -- (поле .screen) - сверяем именно с ним
+    local main = g and g.main and g.main.screen or nil
+    return (not main) or screenAddr == main
+  end
   ev.on("touch", function(_, screenAddr, x, y, button, player)
+    if not fromMainScreen(screenAddr) then return end
     if wm then wm.mouse("touch", x, y, button, player) end
   end)
   ev.on("drag", function(_, screenAddr, x, y, button, player)
+    if not fromMainScreen(screenAddr) then return end
     if wm then wm.mouse("drag", x, y, button, player) end
   end)
   ev.on("drop", function(_, screenAddr, x, y, button, player)
+    if not fromMainScreen(screenAddr) then return end
     if wm then wm.mouse("drop", x, y, button, player) end
   end)
   ev.on("clipboard", function(_, value, player)

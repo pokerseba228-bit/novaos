@@ -156,10 +156,15 @@ function wm.focus(win)
   wm.frameDirty = true
 end
 
+-- Верхнее окно в точке. ВАЖНО: включает и строку ТЕНИ (y == w.y + w.h):
+-- тень визуально часть окна, и клик в неё не должен "проваливаться"
+-- на рабочий стол (раньше под тенью запускались иконки - выглядело как
+-- "клики сквозь окно").
 function wm.topAt(x, y)
   for i = #wm.windows, 1, -1 do
     local w = wm.windows[i]
-    if x >= w.x and x < w.x + w.w and y >= w.y and y < w.y + w.h then
+    if x >= w.x and x < w.x + w.w
+      and y >= w.y and y <= w.y + w.h then
       return w
     end
   end
@@ -329,8 +334,9 @@ function wm.compose()
     if y % 4 == 0 then bg = T.panel end
     scr.rows[y] = { { x = 1, s = (" "):rep(sw), fg = T.panelTx, bg = bg } }
   end
-  -- водяной знак
-  scr:put(2, 2, U.sub("NovaOS 1.0.0", 1, sw), T.desktopTx, T.desktop)
+  -- водяной знак (версия - из NV.version, не дублируем вручную)
+  scr:put(2, 2, U.sub("NovaOS " .. tostring(NV.version or "1.0.0"), 1, sw),
+    T.desktopTx, T.desktop)
   -- иконки приложений (2 колонки)
   local iy = 4
   for i, app in ipairs(wm.apps) do
@@ -490,22 +496,13 @@ function wm.mouse(typ, x, y, button, player)
   local sh = d.h
   local tbY = sh - wm.taskbarH + 1
   if typ == "touch" then
-    -- иконки рабочего стола
-    if y < tbY and not wm.topAt(x, y) then
-      for i, app in ipairs(wm.apps) do
-        if app.icon ~= false then
-          local col = ((i - 1) % 2) * 16 + 2
-          local rowY = 4 + math.floor((i - 1) / 2) * 3
-          if x >= col and x < col + 16 and y >= rowY and y <= rowY + 2 then
-            NV.drv_snd.sfx("click")
-            wm.launch(app.name)
-            return
-          end
-        end
-      end
-      -- клики по меню/таскбару ниже
-    end
-    -- таскбар
+    -- ПОРЯДОК ОБРАБОТКИ КЛИКА (сверху вниз по z-порядку):
+    -- таскбар -> меню "Пуск" (открыто поверх всего) -> окна (вместе с
+    -- тенью) -> иконки стола -> пусто. Раньше иконки проверялись ПЕРВЫМИ,
+    -- а меню/иконки могли не закрываться: клик по иконке/таскбару не доходил
+    -- до блока закрытия меню, меню оставалось висеть поверх окон и ловило
+    -- их клики - выглядело как "нажатия сквозь окна".
+    -- 1) таскбар
     if y == tbY then
       if x <= U.len(NV.loc.t("wm.start")) + 3 then
         NV.drv_snd.sfx("click")
@@ -514,6 +511,7 @@ function wm.mouse(typ, x, y, button, player)
       end
       for _, win in ipairs(wm.windows) do
         if win.tbX and x >= win.tbX and x < win.tbX + win.tbW then
+          wm.menuOpen = false
           if wm.focused == win then
             NV.drv_snd.sfx("click")
             wm.close(win)
@@ -525,38 +523,37 @@ function wm.mouse(typ, x, y, button, player)
       end
       return
     end
-    -- меню "Пуск"
-    if wm.menuOpen and x <= 20 and y <= #wm.apps + 4 then
-      for _, app in ipairs(wm.apps) do
-        if app.menuY == y and x <= 20 then
+    -- 2) меню "Пуск"
+    if wm.menuOpen then
+      if x <= 20 and y <= #wm.apps + 4 then
+        for _, app in ipairs(wm.apps) do
+          if app.menuY == y then
+            wm.menuOpen = false
+            NV.drv_snd.sfx("click")
+            wm.launch(app.name)
+            return
+          end
+        end
+        if wm.aboutY == y then
           wm.menuOpen = false
-          NV.drv_snd.sfx("click")
-          wm.launch(app.name)
+          wm.about()
           return
         end
-      end
-      if wm.aboutY == y then
-        wm.menuOpen = false
-        wm.about()
-        return
-      end
-      if wm.rebootY == y then
-        wm.menuOpen = false
-        wm.confirm(NV.loc.t("wm.rebootq"), function(yes)
-          if yes then computer.shutdown(true) end
-        end)
-        return
-      end
-      if x <= 20 then
+        if wm.rebootY == y then
+          wm.menuOpen = false
+          wm.confirm(NV.loc.t("wm.rebootq"), function(yes)
+            if yes then computer.shutdown(true) end
+          end)
+          return
+        end
+        -- клик внутри меню мимо пунктов: просто закрыть
         wm.menuOpen = false
         return
       end
-    end
-    -- клик вне открытого меню закрывает его
-    if wm.menuOpen and not (x <= 20 and y <= #wm.apps + 4) then
+      -- клик вне меню: закрыть и обработать точку дальше (окно/иконка)
       wm.menuOpen = false
     end
-    -- окна
+    -- 3) окна (topAt включает строку тени - клик в неё не проваливается)
     local hit = wm.topAt(x, y)
     if hit then
       wm.focus(hit)
@@ -569,11 +566,30 @@ function wm.mouse(typ, x, y, button, player)
           wm.drag = { win = hit, dx = x - hit.x, dy = y - hit.y, moved = false }
         end
         return
-      elseif y > hit.y and y <= hit.y + hit.h - 1 then
+      elseif y <= hit.y + hit.h - 1 then
         local cx = x - hit.x + 1 -- координаты canvas окна (колонка 1 = левый край)
         local cy = y - hit.y
         if hit.onMouse then pcall(hit.onMouse, hit, typ, cx, cy, button) end
         return
+      else
+        return -- строка тени: поглощаем, на стол не пропускаем
+      end
+    end
+    -- 4) иконки рабочего стола. Зона клика = ровно нарисованная рамка
+    -- (раньше зона была 16 колонок - шире рисунка, ощущалось как "кнопки
+    -- не там, где нарисованы").
+    for i, app in ipairs(wm.apps) do
+      if app.icon ~= false then
+        local col = ((i - 1) % 2) * 16 + 2
+        local rowY = 4 + math.floor((i - 1) / 2) * 3
+        local label = NV.loc.t(app.key or app.name)
+        local lw = math.max(8, U.len(label) + 2)
+        if x >= col and x <= col + lw + 1
+          and y >= rowY and y <= rowY + 2 then
+          NV.drv_snd.sfx("click")
+          wm.launch(app.name)
+          return
+        end
       end
     end
   elseif typ == "drag" then
@@ -602,7 +618,7 @@ end
 function wm.about()
   wm.dialog{
     title = NV.loc.t("wm.about"),
-    text = NV.loc.t("wm.abouttext"),
+    text = NV.loc.t("wm.abouttext", NV.version or "1.0.0"),
     buttons = { { label = "OK", primary = true } },
   }
 end
