@@ -205,7 +205,21 @@ end
 function vfs.writeAll(p, data)
   local h, err = vfs.open(p, "wb")
   if not h then return nil, err end
-  local ok, werr = h:write(data)
+  -- Пишем кусками по 2048: у файлового прокси OC есть лимит на размер
+  -- одной записи write(), крупный файл одним вызовом терялся/ошибался.
+  local sent, CH, ok, werr = 0, 2048, true, nil
+  while sent < #data do
+    local n = math.min(CH, #data - sent)
+    -- граница валидна, если следующий байт - начало символа UTF-8
+    while n > 1 do
+      local nb = data:byte(sent + n + 1)
+      if not nb or nb < 0x80 or nb >= 0xC0 then break end
+      n = n - 1
+    end
+    ok, werr = h:write(data:sub(sent + 1, sent + n))
+    if not ok then break end
+    sent = sent + n
+  end
   h:close()
   if ok then return true end
   return nil, werr

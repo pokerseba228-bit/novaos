@@ -5,7 +5,9 @@ local wm = {
   nextId = 1,
   focused = nil,
   menuOpen = false,
-  cursor = { x = 40, y = 12 },
+  cursor = { x = 40, y = 12, visible = true },
+  frameDirty = true, -- кадр изменился: нужна перерисовка (compose+flush)
+  pendingFlush = false, -- кадр скомпонован, но не докоммичен на экран
   drag = nil,    -- {win=, dx=, dy=}
   taskbarH = 1,
   apps = {},     -- реестр приложений из /etc/nova/apps.cfg
@@ -40,7 +42,20 @@ function wm.tickClock()
   local t = os.time() -- OC: секунды игрового дня (0..86400)
   local h = math.floor(t / 3600) % 24
   local m = math.floor(t / 60) % 60
-  wm.clockStr = string.format("%02d:%02d", h, m)
+  local s = string.format("%02d:%02d", h, m)
+  if s ~= wm.clockStr then
+    wm.clockStr = s
+    wm.frameDirty = true
+  end
+end
+
+-- Есть что перерисовывать? (вызывается главным циклом)
+function wm.needsFrame()
+  if wm.frameDirty then return true end
+  for _, w in ipairs(wm.windows) do
+    if w.dirty then return true end
+  end
+  return false
 end
 
 -- ---------- Окна ----------
@@ -70,6 +85,7 @@ function wm.createWindow(opts)
   wm.windows[#wm.windows + 1] = win
   wm.byId[win.id] = win
   wm.focus(win)
+  wm.frameDirty = true
   NV.drv_snd.sfx("open")
   return win
 end
@@ -82,6 +98,7 @@ function wm.close(win, silent)
     if w == win then table.remove(wm.windows, i) break end
   end
   wm.byId[win.id] = nil
+  wm.frameDirty = true
   if not silent then NV.drv_snd.sfx("close") end
   if wm.focused == win then
     wm.focused = nil
@@ -95,6 +112,7 @@ end
 
 function wm.procDied(p, withError)
   -- окно процесса закрывается при смерти процесса
+  wm.frameDirty = true
   for i = #wm.windows, 1, -1 do
     local win = wm.windows[i]
     if win.proc and win.proc == p.pid then
@@ -117,6 +135,7 @@ function wm.focus(win)
   wm.windows[#wm.windows + 1] = win
   wm.focused = win
   win.dirty = true
+  wm.frameDirty = true
 end
 
 function wm.topAt(x, y)
@@ -129,6 +148,7 @@ function wm.topAt(x, y)
 end
 
 function wm.invalidate(win)
+  wm.frameDirty = true
   if win then win.dirty = true else
     for _, w in ipairs(wm.windows) do w.dirty = true end
   end
@@ -441,6 +461,7 @@ end
 function wm.mouse(typ, x, y, button, player)
   local d = V.main
   if not d then return end
+  wm.frameDirty = true -- курсор/меню/окна могли измениться
   wm.cursor.x = x
   wm.cursor.y = y
   local sh = d.h
@@ -565,6 +586,7 @@ end
 
 -- ---------- Клавиатура ----------
 function wm.key(kb, char, code, name, player)
+  wm.frameDirty = true
   local win = wm.focused
   if win and not win.dead and win.proc then
     local s = NV.drv_input.state(kb)
