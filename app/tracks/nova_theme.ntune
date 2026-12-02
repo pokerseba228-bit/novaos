@@ -1,0 +1,40 @@
+NTUNE1 nova_theme loop
+# NovaOS demo track 1: industrial arpeggio (square lead + triangle bass)
+C 1 square 0.40
+N A4 125
+N C5 125
+N E5 125
+N A5 125
+N G4 125
+N B4 125
+N D5 125
+N G5 125
+N F4 125
+N A4 125
+N C5 125
+N F5 125
+N E4 125
+N G#4 125
+N B4 125
+N E5 250
+C 2 triangle 0.50
+N A2 250
+N A2 250
+N A2 250
+N A2 250
+N G2 250
+N G2 250
+N G2 250
+N G2 250
+N F2 250
+N F2 250
+N F2 250
+N F2 250
+N E2 250
+N E2 250
+N E2 500
+C 3 sine 0.22
+N A3 1000
+N G3 1000
+N F3 1000
+N E3 1000

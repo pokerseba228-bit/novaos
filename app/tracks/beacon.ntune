@@ -1,0 +1,30 @@
+NTUNE1 beacon
+# NovaOS demo track 2: calm sine beacon
+C 1 sine 0.45
+N E5 300
+N B4 300
+N G4 300
+N B4 300
+N C5 300
+N G4 300
+N E4 300
+N G4 300
+N D5 300
+N A4 300
+N F4 300
+N A4 300
+N B4 600
+C 2 triangle 0.35
+D 300
+N E3 600
+N C3 600
+N D3 600
+N B2 600
+C 3 noise 0.10
+N 440 100
+D 800
+N 440 100
+D 800
+N 440 100
+D 800
+N 440 100

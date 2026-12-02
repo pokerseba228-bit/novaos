@@ -1,0 +1,325 @@
+-- NovaOS lib: updater - центр обновлений NovaOS
+-- Каналы: HTTP (manifest.txt + файлы по base_url) и дискеты (update-N.pkg NPK).
+-- Атомарность: скачивание в /var/stage, проверка adler32, бэкап в /var/backup,
+-- затем применение. Откат: /var/backup/<версия>.
+local updater = {
+  cfg = { url = "", channel = "stable" },
+  localVersion = "unknown",
+}
+
+local MANIFEST = "/etc/nova/manifest.txt"
+local VERSION_FILE = "/etc/nova/version"
+local STAGE = "/var/stage"
+local BACKUP = "/var/backup"
+
+function updater.init()
+  local data = NV.vfs.readAll("/etc/nova/update.cfg")
+  if data then
+    local ok, t = pcall(NV.ser.load, data)
+    if ok and type(t) == "table" then
+      updater.cfg.url = t.url or ""
+      updater.cfg.channel = t.channel or "stable"
+    end
+  end
+  local v = NV.vfs.readAll(VERSION_FILE)
+  if v then updater.localVersion = (v:gsub("%s+", "")) end
+  updater.ensureDirs()
+end
+
+function updater.ensureDirs()
+  NV.vfs.mkdir("/var")
+  NV.vfs.mkdir("/var/log")
+  NV.vfs.mkdir(STAGE)
+  NV.vfs.mkdir(BACKUP)
+end
+
+function updater.saveCfg()
+  local ser = NV.ser
+  local data = ser.save({ url = updater.cfg.url, channel = updater.cfg.channel })
+  NV.vfs.writeAll("/etc/nova/update.cfg", data)
+end
+
+-- ---------- Локальный манифест ----------
+-- format: "#NOVAOS <ver>\npath|size|adler\n..."
+function updater.readManifest(text)
+  local ver = "unknown"
+  local files = {}
+  for line in text:gmatch("([^\r\n]+)") do
+    local mv = line:match("^#NOVAOS%s+(.+)$")
+    if mv then ver = mv end
+    local p, s, a = line:match("^([^|#][^|]*)|(%d+)|(%d+)$")
+    if p then
+      files[#files + 1] = { path = p, size = tonumber(s), adler = tonumber(a) }
+    end
+  end
+  return ver, files
+end
+
+function updater.loadLocalManifest()
+  local text = NV.vfs.readAll(MANIFEST)
+  if not text then return updater.localVersion, {} end
+  return updater.readManifest(text)
+end
+
+function updater.saveLocalManifest(ver, files)
+  local parts = { "#NOVAOS " .. ver }
+  for _, f in ipairs(files) do
+    parts[#parts + 1] = string.format("%s|%d|%d", f.path, f.size, f.adler)
+  end
+  NV.vfs.writeAll(MANIFEST, table.concat(parts, "\n"))
+end
+
+-- Защищённые пути: не трогаются обновлениями (пользовательские/служебные)
+local PROTECTED = {
+  ["/etc/nova/nova.cfg"] = true,
+  ["/etc/nova/manifest.txt"] = true,
+  ["/etc/nova/autorun.cfg"] = true,
+  ["/etc/nova/radar.cfg"] = true,
+}
+
+local function notProtected(p)
+  return not PROTECTED["/" .. p:gsub("^/", "")]
+end
+
+-- Сравнение манифестов: что менять
+function updater.diff(localFiles, remoteFiles)
+  local lmap = {}
+  for _, f in ipairs(localFiles) do lmap[f.path] = f end
+  local rmap = {}
+  for _, f in ipairs(remoteFiles) do rmap[f.path] = f end
+  local changed, added, removed = {}, {}, {}
+  for _, f in ipairs(remoteFiles) do
+    local l = lmap[f.path]
+    if not l then added[#added + 1] = f.path
+    elseif l.adler ~= f.adler then changed[#changed + 1] = f.path end
+  end
+  for _, f in ipairs(localFiles) do
+    if not rmap[f.path] then removed[#removed + 1] = f.path end
+  end
+  -- фильтр защищённых путей
+  local function filt(arr)
+    local out = {}
+    for _, p in ipairs(arr) do
+      if notProtected(p) then out[#out + 1] = p end
+    end
+    return out
+  end
+  added, changed, removed = filt(added), filt(changed), filt(removed)
+  table.sort(added); table.sort(changed); table.sort(removed)
+  return { added = added, changed = changed, removed = removed }
+end
+
+-- ---------- HTTP-канал ----------
+function updater.checkRemote(onProgress)
+  if not updater.cfg.url or updater.cfg.url == "" then
+    return nil, NV.loc.t("upd.nourl")
+  end
+  if not NV.drv_net.inet then
+    return nil, NV.loc.t("upd.noinet")
+  end
+  local url = updater.cfg.url:gsub("/$", "") .. "/manifest.txt"
+  local text, err = NV.drv_net.httpGet(url, onProgress)
+  if not text then return nil, err end
+  local ver, files = updater.readManifest(text)
+  if #files == 0 then return nil, NV.loc.t("upd.badmanifest") end
+  local _, localFiles = updater.loadLocalManifest()
+  local diff = updater.diff(localFiles, files)
+  return { version = ver, files = files, diff = diff }
+end
+
+-- Скачивание изменённых файлов в /var/stage
+function updater.downloadRemote(check, onProgress, onFile)
+  local base = updater.cfg.url:gsub("/$", "")
+  local todo = {}
+  for _, p in ipairs(check.diff.added) do todo[#todo + 1] = p end
+  for _, p in ipairs(check.diff.changed) do todo[#todo + 1] = p end
+  -- очистка stage
+  for name in pairs(NV.vfs.list(STAGE) or {}) do
+    NV.vfs.remove(STAGE .. "/" .. name)
+  end
+  local ok, err = NV.vfs.mkdir(STAGE)
+  local done, failed = 0, {}
+  for i, path in ipairs(todo) do
+    local furl = base .. "/" .. path:gsub("^/", "")
+    local data, derr = NV.drv_net.httpGet(furl, onProgress)
+    if data then
+      -- проверка по манифесту
+      local want
+      for _, f in ipairs(check.files) do
+        if f.path == path then want = f end
+      end
+      if want and NV.pkg.adler32(data) ~= want.adler then
+        failed[#failed + 1] = path .. " (checksum)"
+      else
+        local sp = STAGE .. "/" .. path
+        NV.vfs.mkdir(sp:match("^(.*)/[^/]+$") or "/")
+        NV.vfs.writeAll(sp, data)
+        done = done + 1
+        if onFile then pcall(onFile, i, #todo, path) end
+      end
+    else
+      failed[#failed + 1] = path .. " (" .. tostring(derr) .. ")"
+    end
+  end
+  if #failed > 0 then
+    return false, table.concat(failed, "; ")
+  end
+  return true, #todo
+end
+
+-- ---------- Применение и откат (общий для обоих каналов) ----------
+function updater.backupFile(path, bdir)
+  local src = path
+  if NV.vfs.exists(src) then
+    local dst = bdir .. path
+    NV.vfs.mkdir(dst:match("^(.*)/[^/]+$") or "/")
+    NV.vfs.copy(src, dst)
+  end
+end
+
+function updater.applyStage(remoteFiles, removed, newVer, onFile)
+  -- бэкап
+  local bdir = BACKUP .. "/" .. (newVer or "rollback")
+  NV.vfs.mkdir(bdir)
+  local applied = 0
+  for name in pairs(NV.vfs.list(STAGE) or {}) do
+    local sp = STAGE .. "/" .. name
+    if NV.vfs.isDir(sp) then
+      -- рекурсивно
+      local function walk(dir, rel)
+        for nm, isDir in pairs(NV.vfs.list(dir) or {}) do
+          local full = dir .. "/" .. nm
+          local r = rel .. "/" .. nm
+          if isDir then walk(full, r) else
+            updater.backupFile(r, bdir)
+            NV.vfs.mkdir(r:match("^(.*)/[^/]+$") or "/")
+            NV.vfs.copy(full, r)
+            applied = applied + 1
+            if onFile then pcall(onFile, applied) end
+          end
+        end
+      end
+      walk(sp, "/" .. name)
+    else
+      updater.backupFile("/" .. name, bdir)
+      NV.vfs.copy(sp, "/" .. name)
+      applied = applied + 1
+      if onFile then pcall(onFile, applied) end
+    end
+  end
+  -- удалённые файлы
+  for _, p in ipairs(removed or {}) do
+    updater.backupFile(p, bdir)
+    NV.vfs.remove(p)
+  end
+  -- новая локальная версия + манифест
+  updater.localVersion = newVer or updater.localVersion
+  NV.vfs.writeAll(VERSION_FILE, updater.localVersion)
+  if remoteFiles then
+    local mfiles = {}
+    for _, f in ipairs(remoteFiles) do
+      if notProtected(f.path) then mfiles[#mfiles + 1] = f end
+    end
+    updater.saveLocalManifest(updater.localVersion, mfiles)
+  end
+  return applied
+end
+
+function updater.rollback()
+  -- ищем самый свежий бэкап (последняя версия в /var/backup)
+  local list = NV.vfs.list(BACKUP)
+  local dirs = {}
+  for name, isDir in pairs(list or {}) do
+    if isDir then dirs[#dirs + 1] = name end
+  end
+  table.sort(dirs)
+  if #dirs == 0 then return false, NV.loc.t("upd.nobackup") end
+  local last = dirs[#dirs]
+  local bdir = BACKUP .. "/" .. last
+  local restored = 0
+  local function walk(dir, rel)
+    for nm, isDir in pairs(NV.vfs.list(dir) or {}) do
+      local full = dir .. "/" .. nm
+      local r = rel .. "/" .. nm
+      if isDir then
+        NV.vfs.mkdir(r)
+        walk(full, r)
+      else
+        NV.vfs.mkdir(r:match("^(.*)/[^/]+$") or "/")
+        NV.vfs.copy(full, r)
+        restored = restored + 1
+      end
+    end
+  end
+  walk(bdir, "")
+  return true, restored .. " (" .. last .. ")"
+end
+
+-- ---------- Дискетный канал ----------
+-- ищет update-N.pkg на всех смонтированных дискетах в порядке N
+function updater.readFloppyPackages(onDisk)
+  local disks = {}
+  for _, m in ipairs(NV.vfs.mounts) do
+    if m.mount:match("^/fd%d+$") then
+      local idx
+      for name in pairs(NV.vfs.list(m.mount) or {}) do
+        idx = name:match("^update%-(%d+)%.pkg$") or
+          (name == "update.pkg" and "1" or nil)
+        if idx then disks[tonumber(idx)] = { mount = m.mount, name = name } end
+      end
+    end
+  end
+  -- без индексов: одиночный update.pkg
+  for _, m in ipairs(NV.vfs.mounts) do
+    if m.mount:match("^/fd%d+$") then
+      for name in pairs(NV.vfs.list(m.mount) or {}) do
+        if name == "update.pkg" and not disks[1] then
+          disks[1] = { mount = m.mount, name = name }
+        end
+      end
+    end
+  end
+  local order = {}
+  for i = 1, 9 do
+    if disks[i] then order[#order + 1] = i end
+  end
+  if #order == 0 then return nil, NV.loc.t("upd.nopackage") end
+  -- склеиваем содержимое всех дисков в общий список файлов
+  local entries = {}
+  for _, i in ipairs(order) do
+    if onDisk then pcall(onDisk, i, #order) end
+    local data, err = NV.vfs.readAll(disks[i].mount .. "/" .. disks[i].name)
+    if not data then return nil, tostring(err) end
+    local parsed, perr = NV.pkg.parse(data)
+    if not parsed then return nil, tostring(perr) end
+    local ok, bad = NV.pkg.verify(parsed)
+    if not ok then return nil, NV.loc.t("upd.badpkg", table.concat(bad, ", ")) end
+    for path, f in pairs(parsed) do
+      entries[path] = f
+    end
+  end
+  return entries
+end
+
+function updater.applyEntries(entries, onFile)
+  -- проверка целостности
+  local ok, bad = NV.pkg.verify(entries)
+  if not ok then return false, NV.loc.t("upd.badpkg", table.concat(bad, ", ")) end
+  local bdir = BACKUP .. "/pkg-" .. math.floor(computer.uptime())
+  NV.vfs.mkdir(bdir)
+  local applied = 0
+  for path, f in pairs(entries) do
+    local p = path:gsub("^/", "")
+    updater.backupFile("/" .. p, bdir)
+    local dst = "/" .. p
+    NV.vfs.mkdir(dst:match("^(.*)/[^/]+$") or "/")
+    local okw, werr = NV.vfs.writeAll(dst, f.data)
+    if not okw then return false, tostring(werr) end
+    applied = applied + 1
+    if onFile then pcall(onFile, applied) end
+  end
+  NV.vfs.writeAll(VERSION_FILE, updater.localVersion)
+  return true, applied
+end
+
+return updater

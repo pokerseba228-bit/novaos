@@ -1,0 +1,578 @@
+-- NovaOS lib: wm - оконный менеджер: окна, курсор, таскбар, меню, иконки
+local wm = {
+  windows = {},  -- z-порядок, [1] = нижнее
+  byId = {},
+  nextId = 1,
+  focused = nil,
+  menuOpen = false,
+  cursor = { x = 40, y = 12 },
+  drag = nil,    -- {win=, dx=, dy=}
+  taskbarH = 1,
+  apps = {},     -- реестр приложений из /etc/nova/apps.cfg
+  clockStr = "--:--",
+  lastClick = { t = 0, x = 0, y = 0 },
+  onNothing = nil,
+}
+
+local U, T, V = nil, nil, nil -- utf8, theme, drv_gpu
+local function padEnd(s, n, ch)
+  local len = U.len(s)
+  if len >= n then return U.sub(s, 1, n) end
+  return s .. (ch or " "):rep(n - len)
+end
+wm.padEnd = padEnd
+function wm.init()
+  U = NV.utf8
+  T = NV.theme
+  V = NV.drv_gpu
+  NV.kern.onDeath = wm.procDied
+  NV.kern.every(10, wm.tickClock)
+  -- реестр приложений
+  local data = NV.vfs.readAll("/etc/nova/apps.cfg")
+  if data then
+    local ok, reg = pcall(NV.ser.load, data)
+    if ok and type(reg) == "table" then wm.apps = reg end
+  end
+  wm.tickClock()
+end
+
+function wm.tickClock()
+  local t = os.time() -- OC: секунды игрового дня (0..86400)
+  local h = math.floor(t / 3600) % 24
+  local m = math.floor(t / 60) % 60
+  wm.clockStr = string.format("%02d:%02d", h, m)
+end
+
+-- ---------- Окна ----------
+function wm.createWindow(opts)
+  opts = opts or {}
+  local d = V.main
+  local sw, sh = (d and d.w) or 80, (d and d.h) or 25
+  local w = math.min(opts.w or 60, sw - 4)
+  local h = math.min(opts.h or 16, sh - wm.taskbarH - 4)
+  local n = #wm.windows
+  local x = opts.x or math.max(2, 2 + (n % 6) * 4)
+  local y = opts.y or math.max(2, 2 + (n % 6) * 2)
+  if x + w > sw then x = math.max(1, sw - w - 1) end
+  if y + h > sh - wm.taskbarH then y = math.max(1, sh - wm.taskbarH - h - 1) end
+  local win = {
+    id = wm.nextId,
+    title = opts.title or "window",
+    x = x, y = y, w = w, h = h,
+    proc = NV.kern.self(),
+    app = opts.app,
+    status = nil,
+    dirty = true,
+    dead = false,
+    canvas = V.newCanvas(w, h),
+  }
+  wm.nextId = wm.nextId + 1
+  wm.windows[#wm.windows + 1] = win
+  wm.byId[win.id] = win
+  wm.focus(win)
+  NV.drv_snd.sfx("open")
+  return win
+end
+
+function wm.close(win, silent)
+  if not win or win.dead then return end
+  win.dead = true
+  if win.onClose then pcall(win.onClose, win) end
+  for i, w in ipairs(wm.windows) do
+    if w == win then table.remove(wm.windows, i) break end
+  end
+  wm.byId[win.id] = nil
+  if not silent then NV.drv_snd.sfx("close") end
+  if wm.focused == win then
+    wm.focused = nil
+    local top = wm.windows[#wm.windows]
+    if top then wm.focus(top) end
+  end
+  if win.proc and NV.kern.procs[win.proc] and win.proc ~= NV.kern.self() then
+    NV.kern.send(win.proc, "nv_close")
+  end
+end
+
+function wm.procDied(p, withError)
+  -- окно процесса закрывается при смерти процесса
+  for i = #wm.windows, 1, -1 do
+    local win = wm.windows[i]
+    if win.proc and win.proc == p.pid then
+      local err = withError and p.error or nil
+      wm.close(win, true)
+      if err and NV.wm then
+        wm.alert(string.format("%s: %s", p.name, (err:gsub("\n", " "))))
+      end
+    end
+  end
+end
+
+function wm.focus(win)
+  if wm.focused == win then return end
+  if not win or win.dead then return end
+  -- наверх z-порядка
+  for i, w in ipairs(wm.windows) do
+    if w == win then table.remove(wm.windows, i) break end
+  end
+  wm.windows[#wm.windows + 1] = win
+  wm.focused = win
+  win.dirty = true
+end
+
+function wm.topAt(x, y)
+  for i = #wm.windows, 1, -1 do
+    local w = wm.windows[i]
+    if x >= w.x and x < w.x + w.w and y >= w.y and y < w.y + w.h then
+      return w
+    end
+  end
+end
+
+function wm.invalidate(win)
+  if win then win.dirty = true else
+    for _, w in ipairs(wm.windows) do w.dirty = true end
+  end
+end
+
+function wm.setTitle(win, title)
+  win.title = title
+end
+
+-- ---------- Сообщения процессам ----------
+function wm.alert(text, cb)
+  wm.dialog({
+    title = NV.loc.t("wm.alert"),
+    text = text,
+    buttons = { { label = "OK", cb = cb, primary = true } },
+  })
+end
+
+function wm.confirm(text, cb)
+  wm.dialog({
+    title = NV.loc.t("wm.confirm"),
+    text = text,
+    buttons = {
+      { label = NV.loc.t("ui.yes"), cb = function() cb(true) end, primary = true },
+      { label = NV.loc.t("ui.no"), cb = function() cb(false) end },
+    },
+  })
+end
+
+-- Диалоговое окно (модальность не блокирует процессы; cb по кнопке)
+function wm.dialog(opts)
+  local win = wm.createWindow{
+    title = opts.title or "dialog", w = 44, h = 9, kind = "dialog",
+  }
+  local btns = opts.buttons or { { label = "OK" } }
+  -- геометрия кнопок: зона клика = len+3, интервал 2
+  local bw = 0
+  for i, b in ipairs(btns) do
+    bw = bw + U.len(b.label) + 3 + ((i > 1) and 2 or 0)
+  end
+  win.content = { text = opts.text or "", btns = btns }
+  win.bw = bw
+  win.dirty = true
+  win.onMouse = function(w, typ, x, y, button)
+    local Y = w.h - 3
+    if typ == "touch" and y == Y then
+      local cx = math.floor((w.w - (w.bw or 10)) / 2)
+      for _, b in ipairs(w.content.btns) do
+        local lw = U.len(b.label) + 3
+        if x >= cx and x < cx + lw then
+          NV.drv_snd.sfx("click")
+          wm.close(w, true)
+          if b.cb then pcall(b.cb) end
+          return
+        end
+        cx = cx + lw + 2
+      end
+    end
+  end
+  win.paint = function(w, cv)
+    local t = T
+    cv:fill(1, 1, w.w, w.h - 2, " ", t.contentTx, t.content)
+    cv:put(2, 2, U.sub(w.content.text or "", 1, w.w - 4), t.contentTx, t.content)
+    local text = w.content.text or ""
+    local l2 = U.sub(text, w.w - 3, -1)
+    if U.len(l2) > 0 then
+      cv:put(2, 3, U.sub(l2, 1, w.w - 4), t.contentTx, t.content)
+    end
+    local Y = w.h - 3
+    local cx = math.floor((w.w - (w.bw or 10)) / 2)
+    for _, b in ipairs(w.content.btns) do
+      local lw = U.len(b.label) + 3
+      local bg = b.primary and t.titleAct or t.btn
+      local fg = b.primary and t.titleActT or t.btnTx
+      cv:put(cx, Y, " " .. b.label .. " ", fg, bg)
+      cx = cx + lw + 2
+    end
+  end
+  win.onKey = function(w, char, code, name)
+    if name == "enter" then
+      local b = w.content.btns[1]
+      NV.drv_snd.sfx("click")
+      wm.close(w, true)
+      if b and b.cb then pcall(b.cb) end
+    end
+  end
+  return win
+end
+
+-- ---------- Запуск приложений ----------
+function wm.launch(name, ...)
+  local app = nil
+  for _, a in ipairs(wm.apps) do
+    if a.name == name then app = a end
+  end
+  if not app then return nil, "unknown app: " .. tostring(name) end
+  local chunk, err = NV.loadModule("/app/" .. name .. ".lua")
+  if not chunk then
+    wm.alert(NV.loc.t("wm.loadfail", name, tostring(err)))
+    return nil, err
+  end
+  local ok, mod = pcall(chunk)
+  if not ok or type(mod) ~= "table" then
+    wm.alert(NV.loc.t("wm.loadfail", name, tostring(mod)))
+    return nil, "bad module"
+  end
+  local procFn = function(...)
+    local args = { ... }
+    local win = wm.createWindow{
+      title = NV.loc.t(app.key or app.name),
+      w = mod.w or 60, h = mod.h or 16,
+    }
+    win.app = mod
+    NV.kern.send(NV.kern.self(), "nv_init", table.unpack(args, 1, #args))
+    while true do
+      local e, a1, a2, a3, a4, a5 = NV.kern.recv(0.3)
+      if e == "nv_close" then break
+      elseif e == "nv_init" then
+        local ok2, err2 = pcall(mod.init, win, table.unpack(args, 1, #args))
+        if not ok2 then
+          win.dirty = true
+          NV.wm.alert(NV.loc.t("wm.apperror", name, tostring(err2):gsub("\n", " ")))
+          break
+        end
+      elseif e == "nv_key" then
+        if win.onKey then pcall(win.onKey, win, a1, a2, a3, a4, a5) end
+      elseif e == "nv_mouse" then
+        if win.onMouse then pcall(win.onMouse, win, a1, a2, a3, a4) end
+      elseif e == "nv_resize" then
+        if win.onResize then pcall(win.onResize, win) end
+      elseif e == nil then
+        if win.onTick then pcall(win.onTick, win) end
+      elseif win.onEvent then
+        pcall(win.onEvent, win, e, a1, a2, a3, a4, a5)
+      end
+    end
+    NV.wm.close(win, true)
+  end
+  local pid = NV.kern.spawn("app:" .. name, procFn, ...)
+  return pid
+end
+
+-- ---------- Курсор ----------
+local cursorGlyph
+local function getCursorGlyph()
+  if not cursorGlyph then cursorGlyph = U.char(0x25B8) end -- треугольник-указатель
+  return cursorGlyph
+end
+
+-- ---------- Композиция кадра ----------
+function wm.compose()
+  local d = V.main
+  if not d or not V.screen.canvas then return end
+  local scr = V.screen.canvas
+  local sw, sh = d.w, d.h
+  local tbH = wm.taskbarH
+  -- фон: стальные полосы + водяной знак
+  for y = 1, sh - tbH do
+    local bg = T.desktop
+    if y % 4 == 0 then bg = T.panel end
+    scr.rows[y] = { { x = 1, s = (" "):rep(sw), fg = T.panelTx, bg = bg } }
+  end
+  -- водяной знак
+  scr:put(2, 2, U.sub("NovaOS 1.0.0", 1, sw), T.desktopTx, T.desktop)
+  -- иконки приложений (2 колонки)
+  local iy = 4
+  for i, app in ipairs(wm.apps) do
+    if app.icon ~= false then
+      local col = ((i - 1) % 2) * 16 + 2
+      local rowY = iy + math.floor((i - 1) / 2) * 3
+      local label = NV.loc.t(app.key or app.name)
+      local lw = math.max(8, U.len(label) + 2)
+      scr:put(col, rowY, "+" .. ("="):rep(lw) .. "+", T.panelTx, T.desktop)
+      scr:put(col, rowY + 1, "| " .. U.sub(app.icon .. " " .. label, 1, lw - 2) .. " |",
+        T.panelTx, T.desktop)
+      scr:put(col, rowY + 2, "+" .. ("="):rep(lw) .. "+", T.panelTx, T.desktop)
+    end
+  end
+  -- окна
+  for _, win in ipairs(wm.windows) do
+    if win.dirty and win.paint then
+      win.canvas = V.newCanvas(win.w, win.h)
+      pcall(win.paint, win, win.canvas)
+      win.dirty = false
+    elseif win.dirty and win.app and win.app.paint then
+      win.canvas = V.newCanvas(win.w, win.h)
+      pcall(win.app.paint, win, win.canvas)
+      win.dirty = false
+    end
+    wm.drawWindow(scr, win)
+  end
+  -- таскбар
+  wm.drawTaskbar(scr, sw, sh)
+  -- меню "Пуск"
+  if wm.menuOpen then wm.drawMenu(scr) end
+  -- курсор (поверх всего)
+  if wm.cursor.visible then
+    scr:put(wm.cursor.x, wm.cursor.y, getCursorGlyph(), T.accentTx, T.accent)
+  end
+end
+
+function wm.drawWindow(scr, win)
+  local focused = (wm.focused == win)
+  local tbg = focused and T.titleAct or T.titleIna
+  local tfg = focused and T.titleActT or T.titleInaT
+  local x, y, w, h = win.x, win.y, win.w, win.h
+  -- тень
+  scr:put(x + 1, y + h, (" "):rep(w + 1), T.panelTx, T.shadow)
+  for i = 1, 1 do
+    local row = scr.rows[y + h]
+    if row then row[#row + 1] = { x = x + w, s = " ", fg = T.panelTx, bg = T.shadow } end
+  end
+  -- заголовок
+  local title = U.sub(win.title, 1, w - 7)
+  local pad = w - U.len(title) - 6
+  scr:put(x, y, " " .. title .. (" "):rep(math.max(0, pad)) .. "  ", tfg, tbg)
+  scr:put(x + w - 4, y, " ", tfg, tbg)
+  scr:put(x + w - 3, y, "[x]", T.titleActT, T.err)
+  -- содержимое: копия canvas окна
+  for ry = 1, win.h - 1 do
+    local row = win.canvas.rows[ry]
+    if row then
+      local target = scr.rows[y + ry]
+      if not target then target = {}; scr.rows[y + ry] = target end
+      for _, seg in ipairs(row) do
+        target[#target + 1] = { x = win.x + seg.x - 1, s = seg.s,
+          fg = seg.fg, bg = seg.bg }
+      end
+    else
+      -- пустые строки окна = фон содержимого
+      local target = scr.rows[y + ry]
+      if not target then target = {}; scr.rows[y + ry] = target end
+      target[#target + 1] = { x = x + 1, s = (" "):rep(w - 2),
+        fg = T.contentTx, bg = T.content }
+    end
+  end
+  -- статусная строка
+  if win.status then
+    scr:put(x + 1, y + h - 1, U.sub(win.status, 1, w - 2),
+      T.dimTx, T.content)
+  end
+end
+
+function wm.drawTaskbar(scr, sw, sh)
+  local y = sh - wm.taskbarH + 1
+  scr.rows[y] = {}
+  local row = scr.rows[y]
+  row[1] = { x = 1, s = (" "):rep(sw), fg = T.panelTx, bg = T.panel }
+  -- кнопка "Пуск"
+  scr:put(1, y, "[=" .. NV.loc.t("wm.start") .. "]", T.titleActT, T.titleAct)
+  -- кнопки окон
+  local cx = U.len(NV.loc.t("wm.start")) + 4
+  for _, win in ipairs(wm.windows) do
+    local label = U.sub(win.title, 1, 16)
+    local active = (wm.focused == win)
+    local fg = active and T.titleActT or T.panelTx
+    local bg = active and T.titleAct or T.panel
+    local seg = " " .. label .. " "
+    if cx + U.len(seg) < sw - 8 then
+      scr:put(cx, y, seg, fg, bg)
+      win.tbX = cx
+      win.tbW = U.len(seg)
+      cx = cx + U.len(seg)
+    else
+      win.tbX = nil
+    end
+  end
+  -- RAM и часы
+  local free = math.floor(computer.freeMemory() / 1024)
+  local ramStr = free .. "K"
+  scr:put(sw - 6 - U.len(ramStr), y, ramStr, T.panelTx, T.panel)
+  scr:put(sw - 4, y, wm.clockStr, T.accent, T.panel)
+end
+
+function wm.drawMenu(scr)
+  local h = #wm.apps + 4
+  local w = 20
+  local x, y = 1, 1
+  for i = 0, h - 1 do
+    local row = scr.rows[y + i]
+    if not row then row = {}; scr.rows[y + i] = row end
+    row[#row + 1] = { x = x, s = (" "):rep(w), fg = T.panelTx, bg = T.panel }
+  end
+  scr:put(x, y, ("="):rep(w), T.titleAct, T.titleAct)
+  local i = 0
+  for _, app in ipairs(wm.apps) do
+    i = i + 1
+    local label = " " .. (app.icon or "-") .. " " ..
+      U.sub(NV.loc.t(app.key or app.name), 1, w - 5)
+    scr:put(x, y + i, padEnd(label, w, " "), T.panelTx, T.panel)
+    app.menuY = y + i
+  end
+  i = i + 1
+  scr:put(x, y + i, ("-"):rep(w), T.border, T.panel)
+  i = i + 1
+  scr:put(x, y + i, padEnd(" " .. NV.loc.t("wm.about"), w, " "), T.panelTx, T.panel)
+  wm.aboutY = y + i
+  i = i + 1
+  scr:put(x, y + i, padEnd(" " .. NV.loc.t("wm.reboot"), w, " "), T.err, T.panel)
+  wm.rebootY = y + i
+end
+
+function wm.padEnd(s, n, ch)
+  local len = U.len(s)
+  if len >= n then return U.sub(s, 1, n) end
+  return s .. (ch or " "):rep(n - len)
+end
+
+-- ---------- События мыши ----------
+function wm.mouse(typ, x, y, button, player)
+  local d = V.main
+  if not d then return end
+  wm.cursor.x = x
+  wm.cursor.y = y
+  local sh = d.h
+  local tbY = sh - wm.taskbarH + 1
+  if typ == "touch" then
+    -- иконки рабочего стола
+    if y < tbY and not wm.topAt(x, y) then
+      for i, app in ipairs(wm.apps) do
+        if app.icon ~= false then
+          local col = ((i - 1) % 2) * 16 + 2
+          local rowY = 4 + math.floor((i - 1) / 2) * 3
+          if x >= col and x < col + 16 and y >= rowY and y <= rowY + 2 then
+            NV.drv_snd.sfx("click")
+            wm.launch(app.name)
+            return
+          end
+        end
+      end
+      -- клики по меню/таскбару ниже
+    end
+    -- таскбар
+    if y == tbY then
+      if x <= U.len(NV.loc.t("wm.start")) + 3 then
+        NV.drv_snd.sfx("click")
+        wm.menuOpen = not wm.menuOpen
+        return
+      end
+      for _, win in ipairs(wm.windows) do
+        if win.tbX and x >= win.tbX and x < win.tbX + win.tbW then
+          if wm.focused == win then
+            NV.drv_snd.sfx("click")
+            wm.close(win)
+          else
+            wm.focus(win)
+          end
+          return
+        end
+      end
+      return
+    end
+    -- меню "Пуск"
+    if wm.menuOpen and x <= 20 and y <= #wm.apps + 4 then
+      for _, app in ipairs(wm.apps) do
+        if app.menuY == y and x <= 20 then
+          wm.menuOpen = false
+          NV.drv_snd.sfx("click")
+          wm.launch(app.name)
+          return
+        end
+      end
+      if wm.aboutY == y then
+        wm.menuOpen = false
+        wm.about()
+        return
+      end
+      if wm.rebootY == y then
+        wm.menuOpen = false
+        wm.confirm(NV.loc.t("wm.rebootq"), function(yes)
+          if yes then computer.shutdown(true) end
+        end)
+        return
+      end
+      if x <= 20 then
+        wm.menuOpen = false
+        return
+      end
+    end
+    -- клик вне открытого меню закрывает его
+    if wm.menuOpen and not (x <= 20 and y <= #wm.apps + 4) then
+      wm.menuOpen = false
+    end
+    -- окна
+    local hit = wm.topAt(x, y)
+    if hit then
+      wm.focus(hit)
+      if y == hit.y then
+        -- заголовок
+        if x >= hit.x + hit.w - 3 then
+          NV.drv_snd.sfx("close")
+          wm.close(hit)
+        else
+          wm.drag = { win = hit, dx = x - hit.x, dy = y - hit.y, moved = false }
+        end
+        return
+      elseif y > hit.y and y <= hit.y + hit.h - 1 then
+        local cx = x - hit.x + 1 -- координаты canvas окна (колонка 1 = левый край)
+        local cy = y - hit.y
+        if hit.onMouse then pcall(hit.onMouse, hit, typ, cx, cy, button) end
+        return
+      end
+    end
+  elseif typ == "drag" then
+    if wm.drag and wm.drag.win and not wm.drag.win.dead then
+      local win = wm.drag.win
+      local d2 = V.main
+      local nx = x - wm.drag.dx
+      local ny = y - wm.drag.dy
+      nx = math.max(1, math.min(nx, d2.w - win.w))
+      ny = math.max(1, math.min(ny, d2.h - wm.taskbarH - win.h))
+      if nx ~= win.x or ny ~= win.y then
+        win.x, win.y = nx, ny
+        wm.drag.moved = true
+      end
+    end
+  elseif typ == "drop" then
+    if wm.drag then
+      if not wm.drag.moved then
+        -- это был клик без переноса: уже обработан в touch
+      end
+      wm.drag = nil
+    end
+  end
+end
+
+function wm.about()
+  wm.dialog{
+    title = NV.loc.t("wm.about"),
+    text = NV.loc.t("wm.abouttext"),
+    buttons = { { label = "OK", primary = true } },
+  }
+end
+
+-- ---------- Клавиатура ----------
+function wm.key(kb, char, code, name, player)
+  local win = wm.focused
+  if win and not win.dead and win.proc then
+    local s = NV.drv_input.state(kb)
+    NV.kern.send(win.proc, "nv_key", char, code, name,
+      s.ctrl, s.shift)
+  end
+end
+
+function wm.tickClockAll() end
+
+return wm

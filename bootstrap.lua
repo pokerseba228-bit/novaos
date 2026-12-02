@@ -1,0 +1,264 @@
+-- NovaOS bootstrap.lua - netboot-установка с чистой машины (или из любого OS)
+-- Использование: bootstrap.lua [base_url]   (или BIOS netboot: NB_URL)
+-- base_url по умолчанию задаётся ниже; publish.py подставит адрес автоматически.
+local BASE_URL = "PASTE_BASE_URL_HERE" -- например https://raw.githubusercontent.com/USER/novaos/main
+local ARGS = { ... }
+if ARGS[1] and ARGS[1] ~= "" then BASE_URL = ARGS[1] end
+if BASE_URL == "PASTE_BASE_URL_HERE" then
+  -- попытка получить URL из EEPROM данных (BIOS может сохранить NB_URL в data,
+  -- если первый аргумент BIOS начинается с http)
+  for a in component.list("eeprom") do
+    local p = component.proxy(a)
+    local d = p.getData and p.getData() or ""
+    if d:match("^http") then BASE_URL = d end
+  end
+end
+if not BASE_URL:match("^http") then
+  error("bootstrap: no base URL. Usage: bootstrap.lua <base_url>")
+end
+BASE_URL = BASE_URL:gsub("/$", "")
+
+local function ci(addr, m, ...)
+  local ok, a = pcall(component.invoke, addr, m, ...)
+  if ok then return a end
+  return nil, a
+end
+
+local gpuAddr = component.list("gpu")()
+local screenAddr = component.list("screen")()
+if gpuAddr and screenAddr then
+  ci(gpuAddr, "bind", screenAddr)
+  pcall(ci, gpuAddr, "setResolution", 80, 25)
+  ci(gpuAddr, "setBackground", 0x101317)
+  ci(gpuAddr, "setForeground", 0xd8dde3)
+  ci(gpuAddr, "fill", 1, 1, 80, 25, " ")
+end
+local gy = 1
+local function say(s, fg)
+  if gpuAddr then
+    if fg then ci(gpuAddr, "setForeground", fg) end
+    ci(gpuAddr, "set", 1, gy, tostring(s):sub(1, 78))
+    if fg then ci(gpuAddr, "setForeground", 0xd8dde3) end
+  else
+    print(s)
+  end
+  gy = gy + 1
+  if gy > 24 then gy = 24 end
+end
+
+say("NovaOS netboot bootstrap 1.0.0", 0xe8a13c)
+say("Base: " .. BASE_URL)
+
+local inetAddr = component.list("internet")()
+if not inetAddr then
+  say("ERROR: internet card required for netboot", 0xd95543)
+  return
+end
+local inet = component.proxy(inetAddr)
+
+local function fetch(path)
+  local h = inet.request(BASE_URL .. "/" .. path)
+  if not h then return nil, "request failed" end
+  local ok, err = pcall(h.finishConnect)
+  if not ok then
+    pcall(h.close)
+    return nil, tostring(err)
+  end
+  local buf = {}
+  while true do
+    local d = h.read(8192)
+    if not d then break end
+    if #d > 0 then buf[#buf + 1] = d end
+  end
+  pcall(h.close)
+  return table.concat(buf)
+end
+
+local manifest, err = fetch("manifest.txt")
+if not manifest then
+  say("ERROR: manifest: " .. tostring(err), 0xd95543)
+  return
+end
+local ver = manifest:match("#NOVAOS%s+(%S+)") or "?"
+local fileList = {}
+local lineMap = {}
+for line in manifest:gmatch("([^\r\n]+)") do
+  local p, sz, ad = line:match("^([^|#][^|]*)|(%d+)|(%d+)$")
+  if p then
+    fileList[#fileList + 1] = p
+    lineMap[p] = { sz, ad }
+  end
+end
+say("Remote version " .. ver .. ", files: " .. #fileList)
+
+-- целевой диск
+local disks = {}
+for addr, t in component.list("filesystem") do
+  local cap = ci(addr, "spaceTotal") or 0
+  if cap > 1024 * 1024 then disks[#disks + 1] = addr end
+end
+table.sort(disks, function(a, b)
+  return (ci(a, "spaceTotal") or 0) > (ci(b, "spaceTotal") or 0)
+end)
+local target = disks[1]
+if not target then
+  say("ERROR: no HDD found", 0xd95543)
+  return
+end
+local fs = component.proxy(target)
+say("Target: " .. target:sub(1, 8) .. ".. (" ..
+  math.floor((fs.spaceTotal() or 0) / 1024) .. " KB)")
+gy = gy + 1
+say("Install NovaOS to this disk? [y/N]")
+local line = {}
+while true do
+  local sig, _, ch, code = computer.pullSignal()
+  if sig == "keyDown" then
+    if ch and ch >= 32 and ch < 127 then
+      line[#line + 1] = string.char(ch)
+      if gpuAddr then ci(gpuAddr, "set", #line + 2, gy - 1, string.char(ch)) end
+    elseif code == 28 or code == 156 then break end
+  end
+end
+local ans = table.concat(line):lower()
+if ans ~= "y" and ans ~= "yes" and ans ~= "да" then
+  say("Cancelled.")
+  return
+end
+gy = gy + 1
+
+-- очистка
+if (fs.spaceUsed() or 0) > 0 then
+  local function wipe(dir)
+    local names = fs.list(dir) or function() end
+    for name in names do
+      local full = dir .. name
+      if name:sub(-1) == "/" then
+        wipe(full)
+        fs.remove(full)
+      else
+        fs.remove(full)
+      end
+    end
+  end
+  wipe("/")
+end
+
+-- загрузка и запись
+local function mkdirs(path)
+  local parts = {}
+  for seg in path:gmatch("[^/]+") do parts[#parts + 1] = seg end
+  local cur = ""
+  for i, seg in ipairs(parts) do
+    if i < #parts then
+      cur = cur .. "/" .. seg
+      fs.makeDirectory(cur)
+    end
+  end
+end
+local count = 0
+for i, p in ipairs(fileList) do
+  local data, ferr = fetch(p)
+  if not data then
+    say("ERROR: " .. p .. ": " .. tostring(ferr), 0xd95543)
+    return
+  end
+  mkdirs(p)
+  local h = fs.open(p, "wb")
+  if h then
+    fs.write(h, data)
+    fs.close(h)
+    count = count + 1
+    if count % 15 == 0 then
+      say(string.format("%d/%d files...", count, #fileList))
+    end
+  end
+end
+say("Written " .. count .. " files")
+
+-- конфиги
+local function sstr(s) return "s" .. #s .. ":" .. s end
+local function wf(path, data)
+  mkdirs(path)
+  local h = fs.open(path, "wb")
+  if h then fs.write(h, data); fs.close(h) end
+end
+wf("/etc/nova/update.cfg",
+  "t2:" .. sstr("url") .. sstr(BASE_URL) .. sstr("channel") .. sstr("stable"))
+wf("/etc/nova/nova.cfg",
+  "t5:" .. sstr("lang") .. sstr("ru") ..
+  sstr("volume") .. "n1.0;" ..
+  sstr("hostname") .. sstr("nova") ..
+  sstr("sound") .. "b1;" ..
+  sstr("theme") .. sstr("industrial"))
+wf("/etc/nova/version", ver)
+local apps = {
+  { "terminal", "T" }, { "editor", "E" }, { "fman", "F" }, { "nets", "N" },
+  { "monitor", "M" }, { "radar", "R" }, { "music", "M" }, { "setup", "S" },
+  { "updates", "U" },
+}
+local parts = { "t" .. #apps .. ":" }
+for i, a in ipairs(apps) do
+  parts[#parts + 1] = "n" .. i .. ";" ..
+    "t3:" .. sstr("name") .. sstr(a[1]) ..
+    sstr("icon") .. sstr(a[2]) ..
+    sstr("key") .. sstr("app." .. a[1])
+end
+wf("/etc/nova/apps.cfg", table.concat(parts))
+wf("/etc/nova/autorun.cfg", "t1:n1;" .. sstr("terminal"))
+
+-- локальный манифест
+local function adler32(data)
+  local a, b = 1, 0
+  local n = #data
+  local i = 1
+  while i <= n do
+    local chunkEnd = math.min(i + 2048, n + 1)
+    for j = i, chunkEnd - 1 do
+      a = a + data:byte(j)
+      if a >= 65521 then a = a - 65521 end
+      b = b + a
+      if b >= 65521 then b = b - 65521 end
+    end
+    i = chunkEnd
+  end
+  return b * 65536 + a
+end
+local mparts = { "#NOVAOS " .. ver }
+local mskip = {
+  ["/etc/nova/manifest.txt"] = true, ["/etc/nova/nova.cfg"] = true,
+  ["/etc/nova/autorun.cfg"] = true,
+}
+for i2, p2 in ipairs(fileList) do
+  if not mskip["/" .. p2] then
+    local d = files and files[p2]
+    -- размеры/адлеры берём из удалённого манифеста
+    local sz, ad = lineMap and lineMap[p2] or nil
+    local sz, ad
+    if lineMap[p2] then sz, ad = lineMap[p2][1], lineMap[p2][2] end
+    if sz then
+      mparts[#mparts + 1] = p2 .. "|" .. sz .. "|" .. ad
+    end
+  end
+end
+wf("/etc/nova/manifest.txt", table.concat(mparts))
+
+-- BIOS
+local ee
+for a in component.list("eeprom") do ee = component.proxy(a) end
+if ee then
+  local bios, berr = fetch("bios/novabios.lua")
+  if bios and #bios <= 4096 then
+    pcall(ee.set, bios)
+    say("NovaBIOS flashed")
+  else
+    say("BIOS flash skipped: " .. tostring(berr or (#bios or 0)), 0xd95543)
+  end
+  pcall(ee.setData, target)
+  say("Boot address: " .. target:sub(1, 8) .. "..")
+end
+
+say("", 0x6fae4a)
+say("NovaOS installed!", 0x6fae4a)
+say("Rebooting in 3 seconds...")
+computer.shutdown(true)

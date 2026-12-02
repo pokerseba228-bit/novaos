@@ -1,0 +1,229 @@
+-- NovaOS init.lua - точка входа ядра (загружается BIOS'ом)
+-- Устанавливает окружение NV, грузит библиотеки, драйверы, запускает WM.
+local NV = {}
+_G.NV = NV
+NV.version = "1.0.0"
+
+-- ---------- Загрузка библиотек (без vfs, через component) ----------
+local bootAddr = nil
+pcall(function() bootAddr = computer.getBootAddress() end)
+local function fsProxy(addr)
+  local ok, p = pcall(component.proxy, addr)
+  if ok then return p end
+end
+local sys = bootAddr and fsProxy(bootAddr)
+if not sys then
+  for a in component.list("filesystem") do
+    local p = fsProxy(a)
+    if p then sys = p; bootAddr = a; break end
+  end
+end
+if not sys then error("NovaOS: no system disk found") end
+
+local libCache = {}
+function NV.loadLib(name)
+  if libCache[name] then return libCache[name] end
+  local h = sys.open("/lib/nova/" .. name .. ".lua")
+  if not h then error("NovaOS: missing lib " .. name) end
+  local parts = {}
+  while true do
+    local d = sys.read(h, 8192)
+    if not d then break end
+    parts[#parts + 1] = d
+  end
+  sys.close(h)
+  local chunk = assert(load(table.concat(parts), "=lib/nova/" .. name .. ".lua", "t", _G))
+  local mod = chunk()
+  libCache[name] = mod
+  return mod
+end
+
+function NV.loadModule(path)
+  local h = sys.open(path)
+  if not h then return nil, "not found" end
+  local parts = {}
+  while true do
+    local d = sys.read(h, 8192)
+    if not d then break end
+    parts[#parts + 1] = d
+  end
+  sys.close(h)
+  return load(table.concat(parts), "=" .. path, "t", _G)
+end
+
+local U = NV.loadLib("utf8")
+NV.utf8 = U
+NV.ser = NV.loadLib("ser")
+NV.loc = NV.loadLib("loc")
+NV.theme = NV.loadLib("theme")
+NV.vfs = NV.loadLib("vfs")
+NV.kern = NV.loadLib("kern")
+NV.ev = NV.loadLib("ev")
+NV.drv_gpu = NV.loadLib("drv_gpu")
+NV.drv_gpu.setUtf8(U)
+NV.drv_input = NV.loadLib("drv_input")
+NV.drv_snd = NV.loadLib("drv_snd")
+NV.drv_net = NV.loadLib("drv_net")
+NV.wm = NV.loadLib("wm")
+NV.ui = NV.loadLib("ui")
+NV.pkg = NV.loadLib("pkg")
+NV.tune = NV.loadLib("tune")
+NV.updater = NV.loadLib("updater")
+NV.shell = NV.loadLib("shell")
+
+-- ---------- VFS и конфигурация ----------
+NV.vfs.init(bootAddr)
+local cfg = { lang = "ru", volume = 1.0, theme = "industrial" }
+do
+  local data = NV.vfs.readAll("/etc/nova/nova.cfg")
+  if data then
+    local ok, t = pcall(NV.ser.load, data)
+    if ok and type(t) == "table" then
+      for k, v in pairs(t) do cfg[k] = v end
+    end
+  end
+end
+NV.cfg = cfg
+
+-- локали
+local ruChunk = NV.loadModule("/lib/nova/locale/ru.lua")
+local enChunk = NV.loadModule("/lib/nova/locale/en.lua")
+if enChunk then NV.loc.load("en", enChunk()) end
+if ruChunk then NV.loc.load("ru", ruChunk()) end
+NV.loc.set(cfg.lang or "ru")
+NV.L = function(key, ...) return NV.loc.t(key, ...) end
+
+-- ---------- Драйверы ----------
+NV.drv_gpu.scan()
+NV.drv_input.install()
+NV.drv_snd.scan()
+NV.drv_snd.setTotalVolume(cfg.volume or 1.0)
+NV.drv_net.scan()
+NV.drv_net.install()
+NV.wm.init()
+NV.ui.init()
+NV.shell.init()
+NV.updater.init()
+
+-- Аппаратные события: монтирование и пересканирование
+NV.ev.on("component_added", function(_, addr, ctype)
+  if ctype == "filesystem" then
+    NV.vfs.init(bootAddr)
+    NV.wm.invalidate()
+  elseif ctype == "screen" or ctype == "gpu" then
+    NV.drv_gpu.rescan()
+    NV.wm.invalidate()
+  elseif ctype == "sound" then
+    NV.drv_snd.scan()
+  elseif ctype == "internet" or ctype == "linked_card" then
+    NV.drv_net.scan()
+  end
+end)
+NV.ev.on("component_removed", function(_, addr, ctype)
+  if ctype == "filesystem" then
+    NV.vfs.removeByAddr(addr)
+    NV.wm.invalidate()
+  elseif ctype == "screen" or ctype == "gpu" then
+    NV.drv_gpu.rescan()
+    NV.wm.invalidate()
+  elseif ctype == "sound" then
+    NV.drv_snd.scan()
+  end
+end)
+
+-- ---------- Панель на втором мониторе ----------
+if NV.drv_gpu.panel then
+  local panelT = 0
+  NV.kern.every(2, function()
+    local p = NV.drv_gpu.panel
+    if not p then return end
+    local t = NV.theme
+    NV.drv_gpu.panelFill(1, 1, p.w, p.h, " ", nil, t.desktop)
+    NV.drv_gpu.panelText(2, 1, "NovaOS " .. NV.version .. " - system panel",
+      t.titleAct, t.desktop)
+    NV.drv_gpu.panelText(2, 3, NV.loc.t("panel.memory"), t.panelTx, t.desktop)
+    local tm = computer.totalMemory()
+    local fm = computer.freeMemory()
+    NV.drv_gpu.panelText(2, 4, string.format("  %d / %d KB (%d%% free)",
+      math.floor(fm / 1024), math.floor(tm / 1024), math.floor(fm * 100 / math.max(1, tm))),
+      t.contentTx, t.desktop)
+    NV.drv_gpu.panelText(2, 6, NV.loc.t("panel.disks"), t.panelTx, t.desktop)
+    local y = 7
+    for _, m in ipairs(NV.vfs.mounts) do
+      local sp = NV.vfs.space(m.mount)
+      if sp and y < p.h - 2 then
+        NV.drv_gpu.panelText(2, y, string.format("  %-6s %5dK %s%s", m.mount,
+          math.floor(sp.total / 1024), sp.label,
+          sp.ro and " [ro]" or ""), t.contentTx, t.desktop)
+        y = y + 1
+      end
+    end
+    local wm2 = NV.wm
+    NV.drv_gpu.panelText(2, p.h - 2, NV.loc.t("panel.procs",
+      NV.kern.aliveCount(), wm2.clockStr), t.dimTx, t.desktop)
+  end)
+end
+
+-- ---------- Автозапуск ----------
+NV.drv_snd.sfx("boot")
+local autoRun = NV.vfs.readAll("/etc/nova/autorun.cfg")
+if autoRun then
+  local ok, t = pcall(NV.ser.load, autoRun)
+  if ok and type(t) == "table" then
+    for _, name in ipairs(t) do
+      NV.wm.launch(name)
+    end
+  end
+end
+
+-- ---------- Главный цикл ----------
+local errCount = 0
+local logH
+local function klog(msg)
+  pcall(function()
+    local f = NV.vfs.open("/var/log/kernel.log", "a")
+    if f then
+      f:write(string.format("[%8.2f] %s\n", computer.uptime(), tostring(msg)))
+      f:close()
+    end
+  end)
+end
+NV.klog = klog
+
+while true do
+  local ok, err = pcall(function()
+    NV.ev.pump(0.05)
+    NV.kern.fireTimers()
+    NV.kern.step()
+    NV.wm.compose()
+    if not NV.drv_gpu.screen.flush(NV.drv_gpu.main, 240) then
+      -- не успели: дорисуем в следующем цикле
+      errCount = 0
+    end
+    errCount = 0
+  end)
+  if not ok then
+    errCount = errCount + 1
+    klog("loop error: " .. tostring(err))
+    if errCount > 50 then
+      -- паника: очистим экран и покажем ошибку
+      pcall(function()
+        local d = NV.drv_gpu.main
+        if d then
+          d.gpu.setBackground(0x401010)
+          d.gpu.setForeground(0xffffff)
+          d.gpu.fill(1, 1, d.w, d.h, " ")
+          d.gpu.set(1, 1, "NovaOS kernel panic:")
+          local i = 2
+          for line in tostring(err):gmatch("[^\n]+") do
+            if i < d.h - 1 then
+              d.gpu.set(1, i, line:sub(1, d.w))
+              i = i + 1
+            end
+          end
+        end
+      end)
+      errCount = 0
+    end
+  end
+end
