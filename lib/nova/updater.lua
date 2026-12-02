@@ -5,6 +5,7 @@
 local updater = {
   cfg = { url = "", channel = "stable" },
   localVersion = "unknown",
+  lastCheck = nil, -- результат автопроверки при старте: {time, ok, version, count, err}
 }
 
 local MANIFEST = "/etc/nova/manifest.txt"
@@ -39,6 +40,65 @@ function updater.saveCfg()
   NV.vfs.writeAll("/etc/nova/update.cfg", data)
 end
 
+-- ---------- Версии (semver) ----------
+-- Сравнение "X.Y.Z": возвращает -1 (a<b), 0 (равны), 1 (a>b).
+-- Нечисловые части игнорируются, отсутствующие считаются 0.
+local function verParts(v)
+  local t = {}
+  for n in tostring(v or ""):gmatch("%d+") do
+    t[#t + 1] = tonumber(n)
+  end
+  return t
+end
+
+function updater.versionCmp(a, b)
+  local pa, pb = verParts(a), verParts(b)
+  for i = 1, math.max(#pa, #pb) do
+    local x, y = pa[i] or 0, pb[i] or 0
+    if x ~= y then return x < y and -1 or 1 end
+  end
+  return 0
+end
+
+function updater.versionNewer(a, b)
+  return updater.versionCmp(a, b) > 0
+end
+
+-- Суммарный размер файлов к скачиванию (added+changed) по манифесту
+function updater.updateBytes(check)
+  if not check then return 0 end
+  local sizes = {}
+  for _, f in ipairs(check.files or {}) do sizes[f.path] = f.size or 0 end
+  local total = 0
+  for _, p in ipairs(check.diff.added or {}) do total = total + (sizes[p] or 0) end
+  for _, p in ipairs(check.diff.changed or {}) do total = total + (sizes[p] or 0) end
+  return total
+end
+
+-- ---------- Автопроверка при запуске компьютера ----------
+-- Запускается из init.lua в фоновом процессе: не блокирует загрузку,
+-- результат пишется в updater.lastCheck, GUI "Обновления" подхватывает
+-- его сам (при открытии и через onTick).
+function updater.autoCheck()
+  if not updater.cfg.url or updater.cfg.url == "" then return end
+  if not NV.drv_net.inet then return end
+  if updater.lastCheck then return end -- уже проверяли
+  NV.kern.spawn("autoupd", function()
+    local check, err = updater.checkRemote()
+    local n = 0
+    if check then
+      n = #check.diff.added + #check.diff.changed
+    end
+    updater.lastCheck = {
+      time = computer.uptime(),
+      ok = check ~= nil,
+      version = check and check.version or nil,
+      count = n,
+      err = check and nil or tostring(err),
+    }
+  end)
+end
+
 -- ---------- Локальный манифест ----------
 -- format: "#NOVAOS <ver>\npath|size|adler\n..."
 function updater.readManifest(text)
@@ -47,7 +107,7 @@ function updater.readManifest(text)
   for line in text:gmatch("([^\r\n]+)") do
     local mv = line:match("^#NOVAOS%s+(.+)$")
     if mv then ver = mv end
-    local p, s, a = line:match("^([^|#][^|]*)|(%d+)|(%d+)$")
+    local p, s, a = line:match("^([^|#][^|]*)|(\d+)|(\d+)$")
     if p then
       files[#files + 1] = { path = p, size = tonumber(s), adler = tonumber(a) }
     end

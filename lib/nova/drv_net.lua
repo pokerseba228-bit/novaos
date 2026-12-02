@@ -47,6 +47,7 @@ function drv_net.httpGet(url, onProgress)
   -- установления соединения он возвращает "", по завершении - nil.
   local parts, total = {}, 0
   local idle = 0
+  local lastYield = computer.uptime()
   while true do
     local d = h.read(8192)
     if d == nil then break end -- EOF
@@ -55,6 +56,21 @@ function drv_net.httpGet(url, onProgress)
       total = total + #d
       idle = 0
       if onProgress then pcall(onProgress, { state = "rx", bytes = total }) end
+      -- Отдаём управление планировщику даже при АКТИВНОЙ передаче:
+      -- без этого скачивание большого файла монополизировало корутину и
+      -- замораживало перерисовку UI (прогресс-бар не двигался).
+      if computer.uptime() - lastYield > 0.05 then
+        local pid = NV and NV.kern and NV.kern.self()
+        local pself = pid and NV.kern.procs[pid] or nil
+        if pself then
+          pself.tnext = computer.uptime() + 0.01
+          coroutine.yield("wait")
+          pself.tnext = nil
+        else
+          coroutine.yield("wait") -- вне процесса: уступить главному циклу
+        end
+        lastYield = computer.uptime()
+      end
     else
       -- данных нет: ждём, мягко уступая планировщику (0.05с за итерацию)
       idle = idle + 1
