@@ -15,6 +15,14 @@ end
 if not component or not computer then
   error("bootstrap: component/computer недоступны ни как глобальные, ни через require")
 end
+-- Событийная система OpenOS. Внутри OpenOS компьютер.pullSignal до клавиатуры
+-- не доходит: сигналы раздаёт планировщик OpenOS, и ввод надо брать через
+-- event.pull. В машинном окружении require нет - остаётся pullSignal.
+local EVENT
+if type(require) == "function" then
+  local okE, e = pcall(require, "event")
+  if okE then EVENT = e end
+end
 local BASE_URL = "PASTE_BASE_URL_HERE" -- например https://raw.githubusercontent.com/USER/novaos/main
 local ARGS = { ... }
 if ARGS[1] and ARGS[1] ~= "" then BASE_URL = ARGS[1] end
@@ -126,14 +134,28 @@ gy = gy + 1
 say("Install NovaOS to this disk? [y/N]")
 local line = {}
 while true do
-  local sig, _, ch, code = computer.pullSignal()
+  local sig, _, ch, code
+  if EVENT then
+    -- внутри OpenOS: ввод только через event.pull
+    repeat
+      sig, _, ch, code = EVENT.pull(5, "keyDown")
+    until sig == "keyDown"
+  else
+    sig, _, ch, code = computer.pullSignal()
+  end
   if sig == "keyDown" then
     if ch and ch >= 32 and ch < 127 then
       line[#line + 1] = string.char(ch)
       -- эхо ввода: на отдельной строке под вопросом (row gy), чтобы
       -- не затирать текст вопроса; #line после добавления = позиция символа
       if gpuAddr then ci(gpuAddr, "set", #line, gy, string.char(ch)) end
-    elseif code == 28 or code == 156 then break end
+    elseif ch == 1085 or code == 21 then
+      -- клавиша Y на русской раскладке: символ 'н' (1085) или код клавиши 21
+      line[#line + 1] = "y"
+      if gpuAddr then ci(gpuAddr, "set", #line, gy, "y") end
+    elseif code == 28 or code == 156 then
+      break
+    end
   end
 end
 local ans = table.concat(line):lower()
