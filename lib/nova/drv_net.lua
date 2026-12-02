@@ -40,14 +40,11 @@ function drv_net.httpGet(url, onProgress)
   url = drv_net.fixURL(url)
   local h, err = inet.request(url)
   if not h then return nil, tostring(err or "request failed") end
-  -- ожидание ответа: finishConnect - обычный вызов, паркует машину до заголовков
-  local ok, ferr = pcall(h.finishConnect)
-  if not ok then
-    pcall(h.close)
-    return nil, tostring(ferr or "connection failed")
-  end
-  local code = 0
-  pcall(function() code = (h.response()) or 0 end)
+  -- ВАЖНО: НЕ вызываем h.finishConnect() из процессов: внутри он делает
+  -- computer.pullSignal, а настоящий сигнал достаётся только главному циклу
+  -- (ev.pump) - в корутине процесса он не приходит, и проверка обновлений
+  -- висела навсегда. Вместо этого просто опрашиваем read(): до
+  -- установления соединения он возвращает "", по завершении - nil.
   local parts, total = {}, 0
   local idle = 0
   while true do
@@ -59,23 +56,30 @@ function drv_net.httpGet(url, onProgress)
       idle = 0
       if onProgress then pcall(onProgress, { state = "rx", bytes = total }) end
     else
-      -- данных нет: ждём интернет_ready или таймаут (не блокируем ядро)
+      -- данных нет: ждём, мягко уступая планировщику (0.05с за итерацию)
       idle = idle + 1
-      if idle > 200 then
+      if idle > 600 then -- ~30с
         pcall(h.close)
         return nil, "timeout"
       end
-      if NV and NV.kern and NV.kern.self() then
-        local pself = NV.kern.procs[NV.kern.self()]
-        if pself then
-          pself.tnext = computer.uptime() + 0.05
-          coroutine.yield("wait") -- мягкоеуступание планировщику
-        end
+      local pid = NV and NV.kern and NV.kern.self()
+      local pself = pid and NV.kern.procs[pid] or nil
+      if pself then
+        pself.tnext = computer.uptime() + 0.05
+        coroutine.yield("wait")
+        pself.tnext = nil
+      else
+        coroutine.yield("wait") -- вне процесса: уступить главному циклу
       end
     end
   end
   pcall(h.close)
-  if code ~= 0 and code ~= 200 and (code < 200 or code >= 300) then
+  local code = 0
+  pcall(function()
+    local r = h.response()
+    if type(r) == "number" then code = r end
+  end)
+  if code ~= 0 and (code < 200 or code >= 300) then
     return nil, "HTTP " .. tostring(code)
   end
   return table.concat(parts)

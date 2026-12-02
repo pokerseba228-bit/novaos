@@ -78,7 +78,10 @@ function kern.send(pid, etype, ...)
   return true
 end
 
--- Получить событие из своего ящика (вызов внутри процесса)
+-- Получить событие из своего ящика (вызов внутри процесса).
+-- С таймаутом: nil, если за timeout ничего не пришло (двигает onTick
+-- приложений). Раньше recv не ставил tnext - планировщик будил процесс
+-- только по почте, и таймаут никогда не срабатывал.
 function kern.recv(timeout)
   local pid = kern.self()
   local p = kern.procs[pid]
@@ -86,6 +89,7 @@ function kern.recv(timeout)
   local deadline = timeout and (computer.uptime() + timeout) or nil
   while true do
     if p.inboxn > 0 then
+      p.tnext = nil
       local msg = p.inbox[1]
       for i = 2, p.inboxn do p.inbox[i - 1] = p.inbox[i] end
       p.inbox[p.inboxn] = nil
@@ -93,9 +97,12 @@ function kern.recv(timeout)
       return msg.e, table.unpack(msg.a, 1, #msg.a)
     end
     if deadline and computer.uptime() >= deadline then
+      p.tnext = nil
       return nil -- таймаут без события
     end
+    if deadline then p.tnext = deadline end
     coroutine.yield("wait")
+    p.tnext = nil
   end
 end
 
@@ -106,6 +113,7 @@ function kern.sleep(t)
   if not p then error("kern.sleep outside process", 2) end
   p.tnext = computer.uptime() + (t or 0)
   coroutine.yield("wait")
+  p.tnext = nil
 end
 
 -- Периодический таймер: fn вызывается в контексте главного цикла

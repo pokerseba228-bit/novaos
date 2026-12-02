@@ -55,13 +55,19 @@ function drv_input.install()
     if name == "lshift" or name == "rshift" then s.shift = false end
     if name == "lalt" or name == "ralt" then s.alt = false end
   end)
-  ev.on("touch", function(_, x, y, button, player)
+  -- ВНИМАНИЕ: настоящий OC кладёт в сигналы мыши ПЕРВЫМ аргументом адрес
+  -- экрана: touch(screen, x, y, button, player). Раньше мы читали
+  -- touch(x, y, ...) и в координату x попадала строка-адрес: все сравнения
+  -- координат падали ("attempt to compare string with number"), pcall в
+  -- ev.dispatch молча глотал ошибки - мышь выглядела полностью мёртвой.
+  -- keyDown/clipboard адрес несут штатно: keyDown(keyboard, char, code, player).
+  ev.on("touch", function(_, screenAddr, x, y, button, player)
     if wm then wm.mouse("touch", x, y, button, player) end
   end)
-  ev.on("drag", function(_, x, y, button, player)
+  ev.on("drag", function(_, screenAddr, x, y, button, player)
     if wm then wm.mouse("drag", x, y, button, player) end
   end)
-  ev.on("drop", function(_, x, y, button, player)
+  ev.on("drop", function(_, screenAddr, x, y, button, player)
     if wm then wm.mouse("drop", x, y, button, player) end
   end)
   ev.on("clipboard", function(_, value, player)

@@ -46,11 +46,11 @@ etc/nova/nova.cfg|88|1047404204
 etc/nova/version|6|63308024
 init.lua|8833|1023762084
 lib/nova/drv_gpu.lua|11947|4245885618
-lib/nova/drv_input.lua|3510|3907788017
-lib/nova/drv_net.lua|3913|4204065699
+lib/nova/drv_input.lua|4188|3973091367
+lib/nova/drv_net.lua|4334|2658598409
 lib/nova/drv_snd.lua|6343|3955478958
 lib/nova/ev.lua|2388|3283285372
-lib/nova/kern.lua|5317|144170421
+lib/nova/kern.lua|5755|513657171
 lib/nova/loc.lua|600|3014053108
 lib/nova/locale/en.lua|6616|3319976218
 lib/nova/locale/ru.lua|9595|330920176
@@ -63,5 +63,4 @@ lib/nova/ui.lua|6104|856161585
 lib/nova/updater.lua|10926|1386729574
 lib/nova/utf8.lua|2463|792862920
 lib/nova/vfs.lua|8367|729658828
-lib/nova/wm.lua|18754|4242086294
-etc/nova/motd.txt|19|938214723
+lib/nova/wm.lua|19308|521298716
