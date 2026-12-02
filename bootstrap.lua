@@ -72,7 +72,7 @@ local function say(s, fg)
   if gy > 24 then gy = 24 end
 end
 
-say("NovaOS netboot bootstrap 1.0.1", 0xe8a13c)
+say("NovaOS netboot bootstrap 1.1.0", 0xe8a13c)
 say("Base: " .. BASE_URL)
 
 local inetAddr = component.list("internet")()
@@ -109,7 +109,7 @@ local ver = manifest:match("#NOVAOS%s+(%S+)") or "?"
 local fileList = {}
 local lineMap = {}
 for line in manifest:gmatch("([^\r\n]+)") do
-  local p, sz, ad = line:match("^([^|#][^|]*)|(%d+)|(%d+)$")
+  local p, sz, ad = line:match("^([^|#][^|]*)|(\d+)|(\d+)$")
   if p then
     fileList[#fileList + 1] = p
     lineMap[p] = { sz, ad }
@@ -272,7 +272,7 @@ wf("/etc/nova/nova.cfg",
   sstr("volume") .. "n1.0;" ..
   sstr("hostname") .. sstr("nova") ..
   sstr("sound") .. "b1;" ..
-  sstr("theme") .. sstr("industrial"))
+  sstr("theme") .. sstr("dark"))
 wf("/etc/nova/version", ver)
 local apps = {
   { "terminal", "T" }, { "editor", "E" }, { "fman", "F" }, { "nets", "N" },
