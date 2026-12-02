@@ -109,7 +109,7 @@ local ver = manifest:match("#NOVAOS%s+(%S+)") or "?"
 local fileList = {}
 local lineMap = {}
 for line in manifest:gmatch("([^\r\n]+)") do
-  local p, sz, ad = line:match("^([^|#][^|]*)|(\d+)|(\d+)$")
+  local p, sz, ad = line:match("^([^|#][^|]*)|(%d+)|(%d+)$")
   if p then
     fileList[#fileList + 1] = p
     lineMap[p] = { sz, ad }

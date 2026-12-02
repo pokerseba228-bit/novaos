@@ -63,4 +63,4 @@ lib/nova/ui.lua|6104|856161585
 lib/nova/updater.lua|13186|3567812462
 lib/nova/utf8.lua|2463|792862920
 lib/nova/vfs.lua|8367|729658828
-lib/nova/wm.lua|23528|701502075
+lib/nova/wm.lua|23530|1240536152
