@@ -174,18 +174,23 @@ if ans ~= "y" and ans ~= "yes" and ans ~= "да" then
 end
 gy = gy + 1
 
--- очистка
+-- очистка. ВАЖНО: proxy.list у настоящего OC возвращает ТАБЛИЦУ имён
+-- (каталоги - со слешем "/"), а НЕ итератор-функцию. Итерация по таблице
+-- в generic-for ("for name in names") падает с "attempt to call a table
+-- value". Основной вариант - таблица (ipairs), функцию тоже принимаем.
 if (fs.spaceUsed() or 0) > 0 then
   local function wipe(dir)
-    local names = fs.list(dir) or function() end
-    for name in names do
+    local names = fs.list(dir)
+    local items = {}
+    if type(names) == "table" then
+      for _, n in ipairs(names) do items[#items + 1] = n end
+    elseif type(names) == "function" then
+      for n in names do items[#items + 1] = n end
+    end
+    for _, name in ipairs(items) do
       local full = dir .. name
-      if name:sub(-1) == "/" then
-        wipe(full)
-        fs.remove(full)
-      else
-        fs.remove(full)
-      end
+      if name:sub(-1) == "/" then wipe(full) end
+      fs.remove(full)
     end
   end
   wipe("/")
