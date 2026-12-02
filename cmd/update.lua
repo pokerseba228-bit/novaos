@@ -26,8 +26,16 @@ return function(sh, args, io)
       io.print(NV.loc.t("upd.checkfail", tostring(err)), NV.theme.err) return 1
     end
     local n = #check.diff.added + #check.diff.changed
-    if check.version == upd.localVersion and n == 0 then
+    if n == 0 then
       io.print(NV.loc.t("upd.uptodate", check.version), NV.theme.ok)
+    elseif check.version == upd.localVersion then
+      io.print(NV.loc.t("upd.samever", check.version, n), NV.theme.warn)
+      for _, p in ipairs(check.diff.added) do
+        io.print("  + " .. p, NV.theme.ok)
+      end
+      for _, p in ipairs(check.diff.changed) do
+        io.print("  ~ " .. p, NV.theme.warn)
+      end
     else
       io.print(NV.loc.t("upd.available", check.version))
       for _, p in ipairs(check.diff.added) do
@@ -78,16 +86,25 @@ return function(sh, args, io)
       io.print(NV.loc.t("upd.uptodate", check.version), NV.theme.ok)
       return 0
     end
-    io.print(NV.loc.t("upd.available", check.version))
+    if check.version == upd.localVersion then
+      io.print(NV.loc.t("upd.samever", check.version, n), NV.theme.warn)
+    else
+      io.print(NV.loc.t("upd.available", check.version))
+    end
     io.print(NV.loc.t("upd.downloading", n))
     local ok2, res2 = upd.downloadRemote(check, function(ch)
       io.print("\r" .. NV.loc.t("wget.progress", math.floor(ch.bytes / 1024)))
     end)
     io.print("")
     if not ok2 then
-      io.print(NV.loc.t("upd.checkfail", tostring(res2)), NV.theme.err) return 1
+      io.print(NV.loc.t("upd.checkfail", tostring(res2)), NV.theme.err)
+      io.print(NV.loc.t("upd.cachetip"), NV.theme.dimTx) return 1
     end
-    local ok3, res3 = upd.applyStage(check.files, check.diff.removed, check.version,
+    -- applyStage защищён pcall: раньше любая ошибка применения оставляла
+    -- локальный манифест несохранённым, и каждый update заново качал
+    -- весь тот же билд
+    local ok3, res3 = pcall(upd.applyStage, check.files, check.diff.removed,
+      check.version,
       function(cnt) io.print("\r" .. NV.loc.t("upd.applying", cnt)) end)
     io.print("")
     if ok3 then
