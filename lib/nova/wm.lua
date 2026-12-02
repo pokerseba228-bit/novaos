@@ -31,6 +31,15 @@ function wm.init()
   V = NV.drv_gpu
   NV.kern.onDeath = wm.procDied
   NV.kern.every(10, wm.tickClock)
+  -- ПОСТОЯННОЕ ОБНОВЛЕНИЕ ЭКРАНА: раз в refresh секунд кадр целиком
+  -- перерисовывается (RAM, часы, содержимое окон). flush в drv_gpu
+  -- диффовый: без изменений это не тратит бюджет GPU, при изменениях
+  -- экран всегда живой. Интервал настраивается в nova.cfg (refresh,
+  -- секунды; по умолчанию 1, минимум 0.2).
+  local rt = 1
+  if NV.cfg and tonumber(NV.cfg.refresh) then rt = tonumber(NV.cfg.refresh) end
+  if rt < 0.2 then rt = 0.2 end
+  NV.kern.every(rt, wm.periodicRefresh)
   -- реестр приложений
   local data = NV.vfs.readAll("/etc/nova/apps.cfg")
   if data then
@@ -38,6 +47,13 @@ function wm.init()
     if ok and type(reg) == "table" then wm.apps = reg end
   end
   wm.tickClock()
+end
+
+-- Периодическая перерисовка всего кадра (см. wm.init): включает флаги
+-- и у окон - приложения, забывшие dirty, тоже не застревают.
+function wm.periodicRefresh()
+  wm.frameDirty = true
+  for _, w in ipairs(wm.windows) do w.dirty = true end
 end
 
 function wm.tickClock()
