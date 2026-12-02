@@ -1,4 +1,4 @@
--- NovaBIOS 1.0.0 EEPROM <=4096 | NovaOS | boot/rescue/netboot
+-- NovaBIOS 1.0.0 <=4096
 local NB = "BOOTSTRAP_URL_HERE"
 local I = component.invoke
 local function C(a, m, ...)
@@ -48,12 +48,8 @@ local function TRY(a)
   return load(c, "=init.lua", "t", _G)
 end
 local EE = component.list("eeprom")()
-local function BA()
-  if EE then return C(EE, "getData") end
-end
-local function SA(a)
-  if EE then C(EE, "setData", a) end
-end
+local function BA() if EE then return C(EE, "getData") end end
+local function SA(a) if EE then C(EE, "setData", a) end end
 local function CAND()
   local t, tmp = {}, {}
   for a in component.list("tmpfilesystem") do tmp[a] = true end
@@ -95,7 +91,7 @@ local function LINE()
     if s == "keyDown" then
       if ch and ch >= 32 and ch < 127 then
         l[#l + 1] = string.char(ch)
-        if g then C(g, "set", math.min(gw, 6 + #l), gy - 1, string.char(ch)) end
+        if g then C(g,"set",math.min(gw,6+#l),gy-1,string.char(ch)) end
       elseif co == 28 or co == 156 then
         return table.concat(l)
       end
@@ -105,7 +101,7 @@ end
 local function RESC(r)
   V()
   W("")
-  W("NovaBIOS rescue | ls | boot <addr> | netboot | info | reboot")
+  W("rescue: ls boot <a> netboot info reboot")
   if r then W(tostring(r)) end
   while true do
     W("bios> ")
@@ -132,22 +128,23 @@ local function RESC(r)
   end
 end
 V()
-W("NovaBIOS 1.0.0 | key=rescue")
+W("NovaBIOS 1.0.0 key=rescue")
 local m, t0 = false, computer.uptime()
 while computer.uptime() - t0 < 1.2 do
   if computer.pullSignal(0.05) == "keyDown" then m = true break end
 end
 if m then RESC() return end
-local rs
 for _, a in ipairs(CAND()) do
   local f = TRY(a)
   if f then
     SA(a)
     computer.beep(880, 0.08)
-    return f()
+    local ok, e = pcall(f)
+    if not ok then RESC("OS crash: " .. tostring(e)) end
+    return
   end
 end
 local f = NET()
 if f then return f() end
 computer.beep(220, 0.4)
-RESC("no bootable medium")
+RESC("no boot disk")
