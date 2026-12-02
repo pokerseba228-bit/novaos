@@ -2,7 +2,7 @@
 -- Устанавливает окружение NV, грузит библиотеки, драйверы, запускает WM.
 local NV = {}
 _G.NV = NV
-NV.version = "1.0.1"
+NV.version = "1.1.0"
 
 -- ---------- Загрузка библиотек (без vfs, через component) ----------
 local function fsProxy(addr)
@@ -111,7 +111,7 @@ NV.shell = NV.loadLib("shell")
 
 -- ---------- VFS и конфигурация ----------
 NV.vfs.init(bootAddr)
-local cfg = { lang = "ru", volume = 1.0, theme = "industrial" }
+local cfg = { lang = "ru", volume = 1.0, theme = "dark" }
 do
   local data = NV.vfs.readAll("/etc/nova/nova.cfg")
   if data then
@@ -131,6 +131,9 @@ if ruChunk then NV.loc.load("ru", ruChunk()) end
 NV.loc.set(cfg.lang or "ru")
 NV.L = function(key, ...) return NV.loc.t(key, ...) end
 
+-- тема оформления (dark/light) - до первого кадра WM
+NV.theme.init(cfg)
+
 -- ---------- Драйверы ----------
 NV.drv_gpu.scan()
 NV.drv_input.install()
@@ -142,6 +145,9 @@ NV.wm.init()
 NV.ui.init()
 NV.shell.init()
 NV.updater.init()
+-- Автопроверка актуальности сборки при запуске компьютера: фоновый
+-- процесс, результат сразу виден в центре обновлений (NV.updater.lastCheck)
+NV.updater.autoCheck()
 
 -- Аппаратные события: монтирование и пересканирование
 NV.ev.on("component_added", function(_, addr, ctype)
