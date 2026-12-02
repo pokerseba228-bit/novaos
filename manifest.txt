@@ -64,4 +64,3 @@ lib/nova/updater.lua|10926|1386729574
 lib/nova/utf8.lua|2463|792862920
 lib/nova/vfs.lua|7126|3823133825
 lib/nova/wm.lua|17964|1336191801
-etc/nova/motd.txt|19|938214723

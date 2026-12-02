@@ -1,6 +1,20 @@
 -- NovaOS bootstrap.lua - netboot-установка с чистой машины (или из любого OS)
 -- Использование: bootstrap.lua [base_url]   (или BIOS netboot: NB_URL)
 -- base_url по умолчанию задаётся ниже; publish.py подставит адрес автоматически.
+-- Скрипт работает в двух средах: в "сыром" окружении машины (netboot из BIOS,
+-- там component/computer - глобальные) и внутри OpenOS (там библиотеки
+-- подключаются через require). Шим ниже делает второе пригодным для нас.
+if not component then
+  local okc, c = pcall(require, "component")
+  if okc then component = c end
+end
+if not computer then
+  local okp, p = pcall(require, "computer")
+  if okp then computer = p end
+end
+if not component or not computer then
+  error("bootstrap: component/computer недоступны ни как глобальные, ни через require")
+end
 local BASE_URL = "PASTE_BASE_URL_HERE" -- например https://raw.githubusercontent.com/USER/novaos/main
 local ARGS = { ... }
 if ARGS[1] and ARGS[1] ~= "" then BASE_URL = ARGS[1] end
@@ -57,8 +71,8 @@ end
 local inet = component.proxy(inetAddr)
 
 local function fetch(path)
-  local h = inet.request(BASE_URL .. "/" .. path)
-  if not h then return nil, "request failed" end
+  local h, why = inet.request(BASE_URL .. "/" .. path)
+  if not h then return nil, tostring(why or "request failed") end
   local ok, err = pcall(h.finishConnect)
   if not ok then
     pcall(h.close)
@@ -116,7 +130,9 @@ while true do
   if sig == "keyDown" then
     if ch and ch >= 32 and ch < 127 then
       line[#line + 1] = string.char(ch)
-      if gpuAddr then ci(gpuAddr, "set", #line + 2, gy - 1, string.char(ch)) end
+      -- эхо ввода: на отдельной строке под вопросом (row gy), чтобы
+      -- не затирать текст вопроса; #line после добавления = позиция символа
+      if gpuAddr then ci(gpuAddr, "set", #line, gy, string.char(ch)) end
     elseif code == 28 or code == 156 then break end
   end
 end
@@ -231,9 +247,7 @@ local mskip = {
 }
 for i2, p2 in ipairs(fileList) do
   if not mskip["/" .. p2] then
-    local d = files and files[p2]
     -- размеры/адлеры берём из удалённого манифеста
-    local sz, ad = lineMap and lineMap[p2] or nil
     local sz, ad
     if lineMap[p2] then sz, ad = lineMap[p2][1], lineMap[p2][2] end
     if sz then
