@@ -1,5 +1,8 @@
 -- NovaOS lib: drv_input - клавиатура и мышь: нормализация событий OC
--- keyDown(keyboard, char, code, player), touch/drag/drop(x, y, button, player)
+-- Настоящий OC шлёт клавиатуру как key_down(keyboard, char, code, player),
+-- мышь как touch/drag/drop(screen, x, y, button, player). char приходит
+-- ЧИСЛОМ (Machine.convertArg: Character -> Integer); драйвер к тому же
+-- принимает строку - на всякий случай (некоторые сборки передают строкой).
 local drv_input = {
   keys = {},        -- keyboard addr -> {down={code=true}, ctrl=, shift=, alt=}
   lastKeyboards = {},
@@ -20,9 +23,9 @@ local drv_input = {
     [65] = "f7", [66] = "f8", [67] = "f9", [68] = "f10", [87] = "f11",
     [88] = "f12", [156] = "numpadenter", [157] = "rctrl", [160] = "rshift",
     [184] = "ralt", [200] = "up", [203] = "left", [205] = "right",
-    [208] = "down", [209] = "pageup", [201] = "pagedown", [210] = "insert",
+    [208] = "down", [201] = "pageup", [209] = "pagedown", [210] = "insert",
     [211] = "delete", [199] = "home", [207] = "end", [197] = "pause",
-    [198] = "numlock", [210] = "insert",
+    [198] = "numlock",
   },
 }
 
@@ -35,32 +38,63 @@ function drv_input.state(kb)
   return s
 end
 
+-- char из key_down к числу-кодпойнту: число проходит как есть, строка ->
+-- код первого UTF-8 символа (копия кодов utf8.char в обратную сторону),
+-- пустая/нулевая строка -> nil (непечатаемые клавиши: стрелки, enter...).
+function drv_input.charToCode(char)
+  if type(char) == "number" then return char end
+  if type(char) == "string" and #char > 0 then
+    local b = char:byte(1)
+    if not b or b == 0 then return nil end
+    if b < 0x80 then return b end
+    if b >= 0xC0 and b < 0xE0 then
+      return (b % 0x20) * 0x40 + (char:byte(2) or 0) % 0x40
+    elseif b >= 0xE0 and b < 0xF0 then
+      return (b % 0x10) * 0x1000 + (char:byte(2) or 0) % 0x40 * 0x40
+        + (char:byte(3) or 0) % 0x40
+    elseif b >= 0xF0 and b < 0xF8 then
+      return (b % 0x8) * 0x40000 + (char:byte(2) or 0) % 0x40 * 0x1000
+        + (char:byte(3) or 0) % 0x40 * 0x40 + (char:byte(4) or 0) % 0x40
+    end
+  end
+  return nil
+end
+
 -- Установить обработчики в ev
 function drv_input.install()
   local ev, wm = NV.ev, NV.wm
-  ev.on("keyDown", function(_, kb, char, code, player)
+  -- ВНИМАНИЕ (ГЛАВНЫЙ УРОК КЛАВИАТУРЫ): настоящий OC шлёт имена сигналов
+  -- в snake_case: key_down/key_up (см. Keyboard.scala и документацию).
+  -- Раньше мы слушали только keyDown/keyUp (как слал старый эмулятор) -
+  -- в игре слушателей не было вовсе, клавиатура была мёртвой. Мыши при
+  -- этом повезло: touch/drag/drop в OC называются одинаково в обоих
+  -- регистрах. Слушаем ОБА варианта имен.
+  local function onKeyDown(_, kb, char, code, player)
     local s = drv_input.state(kb)
     s.down[code] = true
     local name = drv_input.keyNames[code]
     if name == "lctrl" or name == "rctrl" then s.ctrl = true end
     if name == "lshift" or name == "rshift" then s.shift = true end
     if name == "lalt" or name == "ralt" then s.alt = true end
-    if wm then wm.key(kb, char, code, name, player) end
-  end)
-  ev.on("keyUp", function(_, kb, char, code, player)
+    if wm then wm.key(kb, drv_input.charToCode(char), code, name, player) end
+  end
+  local function onKeyUp(_, kb, char, code, player)
     local s = drv_input.state(kb)
     s.down[code] = nil
     local name = drv_input.keyNames[code]
     if name == "lctrl" or name == "rctrl" then s.ctrl = false end
     if name == "lshift" or name == "rshift" then s.shift = false end
     if name == "lalt" or name == "ralt" then s.alt = false end
-  end)
+  end
+  ev.on("key_down", onKeyDown)
+  ev.on("keyDown", onKeyDown) -- совместимость: старый эмулятор/сборки
+  ev.on("key_up", onKeyUp)
+  ev.on("keyUp", onKeyUp)    -- совместимость: старый эмулятор/сборки
   -- ВНИМАНИЕ: настоящий OC кладёт в сигналы мыши ПЕРВЫМ аргументом адрес
   -- экрана: touch(screen, x, y, button, player). Раньше мы читали
   -- touch(x, y, ...) и в координату x попадала строка-адрес: все сравнения
   -- координат падали ("attempt to compare string with number"), pcall в
   -- ev.dispatch молча глотал ошибки - мышь выглядела полностью мёртвой.
-  -- keyDown/clipboard адрес несут штатно: keyDown(keyboard, char, code, player).
   ev.on("touch", function(_, screenAddr, x, y, button, player)
     if wm then wm.mouse("touch", x, y, button, player) end
   end)
