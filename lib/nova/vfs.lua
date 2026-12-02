@@ -71,10 +71,19 @@ end
 function vfs.list(p)
   local m, rel = vfs.resolve(p)
   if not m then return nil, "no such mount: " .. tostring(p) end
-  local ok, iter = pcall(m.proxy.list, rp(m, rel))
-  if not ok or not iter then return {}, nil end
+  -- proxy.list у настоящего OC возвращает ТАБЛИЦУ имён (каталоги - с "/"),
+  -- а НЕ итератор. Поддерживаем оба варианта: таблица - основной путь,
+  -- функция - на случай прокси-обёрток, возвращающих итератор.
+  local ok, res = pcall(m.proxy.list, rp(m, rel))
+  if not ok or not res then return {}, nil end
   local out = {}
-  for name in iter do
+  local names = {}
+  if type(res) == "table" then
+    for _, n in ipairs(res) do names[#names + 1] = n end
+  elseif type(res) == "function" then
+    for n in res do names[#names + 1] = n end
+  end
+  for _, name in ipairs(names) do
     if name:sub(-1) == "/" then
       out[name:sub(1, -2)] = true
     else
