@@ -1,4 +1,4 @@
-#NOVAOS 1.0.0
+#NOVAOS 1.0.1
 app/editor.lua|9430|2064303914
 app/fman.lua|6582|1145824942
 app/monitor.lua|5103|3964840933
@@ -37,23 +37,23 @@ cmd/reboot.lua|218|2409845822
 cmd/rm.lua|755|2982019583
 cmd/sysinfo.lua|654|354277604
 cmd/uname.lua|270|2192203629
-cmd/update.lua|3846|702345827
+cmd/update.lua|4613|4256246880
 cmd/wget.lua|782|2114192924
 cmd/whoami.lua|129|541996211
 etc/nova/apps.cfg|469|2253759700
 etc/nova/autorun.cfg|17|838272507
 etc/nova/nova.cfg|88|1047404204
-etc/nova/version|6|63308024
-init.lua|8833|1023762084
+etc/nova/version|6|63439097
+init.lua|8833|1585667749
 lib/nova/drv_gpu.lua|11947|4245885618
-lib/nova/drv_input.lua|6374|3204891994
+lib/nova/drv_input.lua|7516|3228839037
 lib/nova/drv_net.lua|4334|2658598409
 lib/nova/drv_snd.lua|6343|3955478958
 lib/nova/ev.lua|2388|3283285372
 lib/nova/kern.lua|5755|513657171
 lib/nova/loc.lua|600|3014053108
-lib/nova/locale/en.lua|6616|3319976218
-lib/nova/locale/ru.lua|9595|330920176
+lib/nova/locale/en.lua|6806|4212068199
+lib/nova/locale/ru.lua|9934|3214227758
 lib/nova/pkg.lua|3169|2818942122
 lib/nova/ser.lua|2528|777080878
 lib/nova/shell.lua|3765|2838423080
@@ -63,4 +63,4 @@ lib/nova/ui.lua|6104|856161585
 lib/nova/updater.lua|10926|1386729574
 lib/nova/utf8.lua|2463|792862920
 lib/nova/vfs.lua|8367|729658828
-lib/nova/wm.lua|20325|991069345
+lib/nova/wm.lua|22115|340245703
