@@ -1,7 +1,8 @@
 -- NovaOS app: updates - центр обновлений (GUI)
--- Тулбар CHECK/INSTALL/FLOPPY/ROLLBACK (+REBOOT NOW после установки),
+-- Тулбар CHECK/INSTALL/FLOPPY (+REBOOT NOW после установки),
 -- строка версий (локальная/сервер/статус), прогресс-бар с % и скоростью,
 -- история последних скачанных файлов, лог.
+-- ОТКАТ ТОЛЬКО ЧЕРЕЗ КОНСОЛЬ (update rollback) - кнопки в GUI нет.
 -- Адрес сервера обновлений задаётся в Настройках (setup).
 local updates = {
   title = "Updates",
@@ -16,7 +17,6 @@ local BTNS = {
   { id = "check",    label = " CHECK " },
   { id = "install",  label = " INSTALL " },
   { id = "floppy",   label = " FLOPPY " },
-  { id = "rollback", label = " ROLLBACK " },
 }
 local REBOOT_LABEL = " REBOOT NOW " -- 12 колонок, правый край тулбара
 
@@ -68,15 +68,28 @@ function updates.init(win)
         NV.loc.t("upd.st.error") .. " (" .. tostring(lc.err) .. ")"),
         NV.theme.err)
       setStatus(NV.loc.t("upd.st.error"), NV.theme.err)
-    elseif (lc.count or 0) == 0 then
-      print(NV.loc.t("upd.autostart", NV.loc.t("upd.st.uptodate")),
-        NV.theme.ok)
-      setStatus(NV.loc.t("upd.st.uptodate"), NV.theme.ok)
     else
-      print(NV.loc.t("upd.autostart",
-        NV.loc.t("upd.st.available", lc.version)), NV.theme.warn)
-      setStatus(NV.loc.t("upd.st.available", lc.version), NV.theme.warn)
-      print(NV.loc.t("upd.recommend"), NV.theme.warn)
+      -- GATE ПО ВЕРСИЯМ: "требует обновиться" только если версия сервера
+      -- СТРОГО НОВЕЕ локальной. Совпадение версий при расхождении манифеста
+      -- (чистая установка, старый установщик) - НЕ повод для установки.
+      local cmp = NV.updater.versionCmp(lc.version, NV.updater.localVersion)
+      if (lc.count or 0) == 0 or cmp < 0 then
+        print(NV.loc.t("upd.autostart", NV.loc.t("upd.st.uptodate")),
+          NV.theme.ok)
+        setStatus(NV.loc.t("upd.st.uptodate"), NV.theme.ok)
+        if lc.healed then
+          print(NV.loc.t("upd.selfheal"), NV.theme.dimTx)
+        end
+      elseif cmp == 0 then
+        print(NV.loc.t("upd.autostart",
+          NV.loc.t("upd.samedrift", lc.version, lc.count)), NV.theme.dimTx)
+        setStatus(NV.loc.t("upd.st.same"), NV.theme.dimTx)
+      else
+        print(NV.loc.t("upd.autostart",
+          NV.loc.t("upd.st.available", lc.version)), NV.theme.warn)
+        setStatus(NV.loc.t("upd.st.available", lc.version), NV.theme.warn)
+        print(NV.loc.t("upd.recommend"), NV.theme.warn)
+      end
     end
     win.dirty = true
   end
@@ -108,7 +121,8 @@ function updates.init(win)
     win.check = check
     win.serverVer = check.version
     local n = #check.diff.added + #check.diff.changed
-    local cmp = NV.updater.versionCmp(check.version, NV.updater.localVersion)
+    local cmp = check.cmp or
+      NV.updater.versionCmp(check.version, NV.updater.localVersion)
     if cmp < 0 then
       -- на сервере сборка старее локальной: обновление не требуется
       print(NV.loc.t("upd.older", check.version), NV.theme.dimTx)
@@ -116,6 +130,17 @@ function updates.init(win)
     elseif n == 0 then
       print(NV.loc.t("upd.uptodate", check.version), NV.theme.ok)
       setStatus(NV.loc.t("upd.st.uptodate"), NV.theme.ok)
+      if check.healed then
+        print(NV.loc.t("upd.selfheal"), NV.theme.dimTx)
+      end
+    elseif cmp == 0 then
+      -- та же версия, файлы различаются: НЕ рекомендуем установку в GUI,
+      -- переустановка - через консоль (update install force)
+      print(NV.loc.t("upd.samedrift", check.version, n), NV.theme.dimTx)
+      setStatus(NV.loc.t("upd.st.same"), NV.theme.dimTx)
+      if check.healed then
+        print(NV.loc.t("upd.selfheal"), NV.theme.dimTx)
+      end
     else
       print(NV.loc.t("upd.available", check.version), NV.theme.warn)
       for _, p in ipairs(check.diff.added) do print("  + " .. p, NV.theme.ok) end
@@ -266,28 +291,6 @@ function updates.init(win)
     win.dirty = true
   end
 
-  local function doRollback()
-    if win.busy then return end
-    win.busy = true
-    win.phase = "rollback"
-    win.dirty = true
-    local ok, res = NV.updater.rollback()
-    win.busy = false
-    win.phase = nil
-    if ok then
-      print(NV.loc.t("upd.rolledback", tostring(res)), NV.theme.ok)
-      print(NV.loc.t("upd.rebootmsg", NV.updater.localVersion), NV.theme.warn)
-      win.rebootReady = true
-      win.status = NV.loc.t("upd.rebootmsg", NV.updater.localVersion)
-      NV.drv_snd.sfx("ok")
-    else
-      print(NV.loc.t("upd.checkfail", tostring(res)), NV.theme.err)
-      setStatus(NV.loc.t("upd.st.error"), NV.theme.err)
-      NV.drv_snd.sfx("error")
-    end
-    win.dirty = true
-  end
-
   win.onMouse = function(w, typ, x, y)
     if typ ~= "touch" then return end
     if y ~= 1 then return end
@@ -303,8 +306,7 @@ function updates.init(win)
         NV.drv_snd.sfx("click")
         if b.id == "check" then doCheck()
         elseif b.id == "install" then doInstall()
-        elseif b.id == "floppy" then doFloppy()
-        elseif b.id == "rollback" then doRollback() end
+        elseif b.id == "floppy" then doFloppy() end
         return
       end
     end
