@@ -19,6 +19,17 @@ local wm = {
 }
 
 local U, T, V = nil, nil, nil -- utf8, theme, drv_gpu
+-- кэш строк-заполнителей: кадр собирается десятки раз в секунду,
+--(" "):rep(n) на каждый кадр создавал мусор для GC - берём из кэша ОЗУ
+local spaceCache = {}
+local function spaces(n)
+  local s = spaceCache[n]
+  if not s then
+    s = (" "):rep(n)
+    spaceCache[n] = s
+  end
+  return s
+end
 local function padEnd(s, n, ch)
   local len = U.len(s)
   if len >= n then return U.sub(s, 1, n) end
@@ -128,6 +139,8 @@ function wm.init()
   V = NV.drv_gpu
   NV.kern.onDeath = wm.procDied
   NV.kern.every(10, wm.tickClock)
+  -- реакция на смену разрешения (Настройки -> Дисплей)
+  NV.drv_gpu.onResize = wm.onDisplayResized
   -- ПОСТОЯННОЕ ОБНОВЛЕНИЕ ЭКРАНА: раз в refresh секунд кадр целиком
   -- перерисовывается (RAM, часы, содержимое окон). flush в drv_gpu
   -- диффовый: без изменений это не тратит бюджет GPU, при изменениях
@@ -183,6 +196,23 @@ end
 function wm.periodicRefresh()
   wm.frameDirty = true
   for _, w in ipairs(wm.windows) do w.dirty = true end
+end
+
+-- Смена разрешения рабочего стола: перестраиваем сетку иконок,
+-- втягиваем окна в новые границы и сообщаем приложениям (nv_resize).
+-- Позиции иконок НЕ стираем: iconRect сам клампит к новой сетке.
+function wm.onDisplayResized()
+  local d = V.main
+  if not d then return end
+  for _, w in ipairs(wm.windows) do
+    if w.x + w.fw > d.w then w.x = math.max(1, d.w - w.fw) end
+    if w.y + w.fh > d.h - wm.taskbarH then
+      w.y = math.max(1, d.h - wm.taskbarH - w.fh)
+    end
+    w.dirty = true
+    if w.proc then NV.kern.send(w.proc, "nv_resize") end
+  end
+  wm.frameDirty = true
 end
 
 function wm.tickClock()
@@ -471,7 +501,7 @@ function wm.compose()
   for y = 1, sh - tbH do
     local bg = T.desktop
     if y % 4 == 0 then bg = T.panel end
-    scr.rows[y] = { { x = 1, s = (" "):rep(sw), fg = T.panelTx, bg = bg } }
+    scr.rows[y] = { { x = 1, s = spaces(sw), fg = T.panelTx, bg = bg } }
   end
   -- водяной знак (версия - из NV.version) в правом нижнем углу стола:
   -- верхние клетки заняты плитками иконок
@@ -508,13 +538,19 @@ function wm.compose()
   end
   -- окна
   for _, win in ipairs(wm.windows) do
-    if win.dirty and win.paint then
-      win.canvas = V.newCanvas(win.w, win.h)
-      pcall(win.paint, win, win.canvas)
-      win.dirty = false
-    elseif win.dirty and win.app and win.app.paint then
-      win.canvas = V.newCanvas(win.w, win.h)
-      pcall(win.app.paint, win, win.canvas)
+    if win.dirty then
+      -- Переиспользуем canvas окна (экономия ОЗУ и мусора GC): новый
+      -- только при смене размера. Перед перерисовкой строки сбрасываем
+      -- (paint рисует весь кадр заново).
+      if not win.canvas or win.canvas.w ~= win.w or win.canvas.h ~= win.h then
+        win.canvas = V.newCanvas(win.w, win.h)
+      end
+      win.canvas.rows = {}
+      if win.paint then
+        pcall(win.paint, win, win.canvas)
+      elseif win.app and win.app.paint then
+        pcall(win.app.paint, win, win.canvas)
+      end
       win.dirty = false
     end
     wm.drawWindow(scr, win)
@@ -556,7 +592,7 @@ function wm.drawWindow(scr, win)
       end
     else
       -- пустые строки окна = фон содержимого
-      target[#target + 1] = { x = x + 1, s = (" "):rep(win.w),
+      target[#target + 1] = { x = x + 1, s = spaces(win.w),
         fg = T.contentTx, bg = T.content }
     end
   end
@@ -566,7 +602,7 @@ function wm.drawWindow(scr, win)
     scr:put(x, ry, " ", T.panelTx, bcol)
     scr:put(x + fw - 1, ry, " ", T.panelTx, bcol)
   end
-  scr:put(x, y + fh - 1, (" "):rep(fw), T.panelTx, bcol)
+  scr:put(x, y + fh - 1, spaces(fw), T.panelTx, bcol)
   -- статусная строка поверх нижней стороны рамки
   if win.status then
     scr:put(x + 1, y + fh - 1, U.sub(win.status, 1, fw - 2),
@@ -578,7 +614,7 @@ function wm.drawTaskbar(scr, sw, sh)
   local y = sh - wm.taskbarH + 1
   scr.rows[y] = {}
   local row = scr.rows[y]
-  row[1] = { x = 1, s = (" "):rep(sw), fg = T.panelTx, bg = T.panel }
+  row[1] = { x = 1, s = spaces(sw), fg = T.panelTx, bg = T.panel }
   -- кнопка "Пуск"
   scr:put(1, y, "[=" .. NV.loc.t("wm.start") .. "]", T.titleActT, T.titleAct)
   -- кнопки окон
@@ -612,7 +648,7 @@ function wm.drawMenu(scr)
   for i = 0, h - 1 do
     local row = scr.rows[y + i]
     if not row then row = {}; scr.rows[y + i] = row end
-    row[#row + 1] = { x = x, s = (" "):rep(w), fg = T.panelTx, bg = T.panel }
+    row[#row + 1] = { x = x, s = spaces(w), fg = T.panelTx, bg = T.panel }
   end
   scr:put(x, y, ("="):rep(w), T.titleAct, T.titleAct)
   local i = 0
@@ -759,10 +795,11 @@ function wm.mouse(typ, x, y, button, player)
       if nx ~= wm.iconDrag.ox or ny ~= wm.iconDrag.oy then
         wm.iconDrag.moved = true
       end
-      -- троттлинг: не чаще 20 кадров/с - картинка ровнее, координаты
-      -- между перерисовками не теряются (копятся в px/py)
+      -- троттлинг: не чаще кадровой частоты (Настройки -> Дисплей) -
+      -- картинка ровнее, координаты между перерисовками не теряются
+      -- (копятся в px/py)
       local now = computer.uptime()
-      if now - wm.lastDragRedraw >= 0.05 then
+      if now - wm.lastDragRedraw >= 1 / ((tonumber(NV.cfg.fps) or 20)) then
         wm.lastDragRedraw = now
         wm.frameDirty = true
       end
@@ -779,9 +816,9 @@ function wm.mouse(typ, x, y, button, player)
         win.x, win.y = nx, ny
         wm.drag.moved = true
         -- троттлинг перерисовки при переносе окна (см. блок иконок):
-        -- промежуточные события копятся в координатах, кадр - 20/с
+        -- промежуточные события копятся в координатах, кадр - 1/fps
         local now = computer.uptime()
-        if now - wm.lastDragRedraw >= 0.05 then
+        if now - wm.lastDragRedraw >= 1 / ((tonumber(NV.cfg.fps) or 20)) then
           wm.lastDragRedraw = now
           wm.frameDirty = true
         end
