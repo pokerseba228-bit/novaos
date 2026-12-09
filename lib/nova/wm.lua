@@ -25,6 +25,103 @@ local function padEnd(s, n, ch)
   return s .. (ch or " "):rep(n - len)
 end
 wm.padEnd = padEnd
+
+-- ---------- Рабочий стол: иконки-плитки (как в Windows) ----------
+-- Плитка: 3 строки пиктограммы + строка с названием. Сетка: шаг PITCH_X
+-- по горизонтали и PITCH_Y по вертикали. Иконки перетаскиваются мышью,
+-- позиции сохраняются в /etc/nova/desktop.cfg и восстанавливаются при
+-- перезагрузке. Отрисовка и hit-тест кликов используют ОДНУ функцию
+-- wm.iconRect - зоны кликов не могут разъехаться с картинкой.
+local ICON_W, ICON_H = 10, 4
+local PITCH_X, PITCH_Y = 11, 5
+local DESKTOP_CFG = "/etc/nova/desktop.cfg"
+
+-- Пиктограммы приложений (только проверенные глифы OC: рамки, блоки, ▸)
+local ICONS = {
+  terminal = { "┌─────┐", "│ _ ▸ │", "└─────┘" },
+  editor   = { "┌─────┐", "│ ─── │", "└─────┘" },
+  fman     = { "┌─┬───┐", "│ │███│", "└─┴───┘" },
+  nets     = { "┌─────┐", "│ ═╦═ │", "└─────┘" },
+  monitor  = { "┌─────┐", "│▁▃█▃▁│", "└─────┘" },
+  radar    = { "╭─────╮", "│  ▸  │", "╰─────╯" },
+  music    = { "┌─────┐", "│ ▃█▃ │", "└─────┘" },
+  setup    = { "┌─────┐", "│ ─┼─ │", "└─────┘" },
+  updates  = { "┌─────┐", "│ ▄▆█ │", "└─────┘" },
+}
+local ICON_FALLBACK = { "┌─────┐", "│  ▸  │", "└─────┘" }
+
+wm.iconDrag = nil             -- {app=,dx=,dy=,px=,py=,ox=,oy=,moved=}
+wm.desktop = { pos = {} }     -- [имя приложения] = {col=,row=}
+wm.lastDragRedraw = 0         -- троттлинг перерисовки при переносе
+
+-- Число клеток сетки, влезающих на экран
+function wm.gridSize()
+  local d = V.main
+  local sw, sh = (d and d.w) or 80, (d and d.h) or 25
+  local cols = math.floor((sw - ICON_W) / PITCH_X) + 1
+  local rows = math.floor((sh - wm.taskbarH - ICON_H) / PITCH_Y) + 1
+  if cols < 1 then cols = 1 end
+  if rows < 1 then rows = 1 end
+  return cols, rows
+end
+
+-- Позиция плитки иконки (единый источник для paint и onMouse)
+function wm.iconRect(app)
+  local pos = wm.desktop.pos[app.name]
+  if not pos then
+    pos = { col = 0, row = 0 }
+    wm.desktop.pos[app.name] = pos
+  end
+  local cols, rows = wm.gridSize()
+  local col = math.min(pos.col or 0, cols - 1)
+  local row = math.min(pos.row or 0, rows - 1)
+  return { x = 1 + col * PITCH_X, y = 1 + row * PITCH_Y,
+    w = ICON_W, h = ICON_H, col = col, row = row }
+end
+
+function wm.saveDesktop()
+  local out = { pos = {} }
+  for name, pos in pairs(wm.desktop.pos) do
+    out.pos[name] = { col = pos.col, row = pos.row }
+  end
+  NV.vfs.writeAll(DESKTOP_CFG, NV.ser.save(out))
+end
+
+-- Прилипание к сетке после переноса + запрет двух иконок в одной клетке
+function wm.snapIcon(app, px, py)
+  local cols, rows = wm.gridSize()
+  local col = math.max(0, math.min(cols - 1,
+    math.floor((px - 1) / PITCH_X + 0.5)))
+  local row = math.max(0, math.min(rows - 1,
+    math.floor((py - 1) / PITCH_Y + 0.5)))
+  local taken = {}
+  for _, a in ipairs(wm.apps) do
+    if a ~= app and a.icon ~= false then
+      local r = wm.iconRect(a)
+      taken[r.col .. ":" .. r.row] = true
+    end
+  end
+  if taken[col .. ":" .. row] then
+    -- ближайшая свободная клетка
+    local best
+    for dc = -(cols - 1), cols - 1 do
+      for dr = -(rows - 1), rows - 1 do
+        local c, r2 = col + dc, row + dr
+        if (dc ~= 0 or dr ~= 0) and c >= 0 and c < cols
+          and r2 >= 0 and r2 < rows and not taken[c .. ":" .. r2] then
+          local dist = dc * dc + dr * dr
+          if not best or dist < best.d then
+            best = { col = c, row = r2, d = dist }
+          end
+        end
+      end
+    end
+    if best then col, row = best.col, best.row end
+  end
+  wm.desktop.pos[app.name] = { col = col, row = row }
+  wm.saveDesktop()
+  wm.frameDirty = true
+end
 function wm.init()
   U = NV.utf8
   T = NV.theme
@@ -45,6 +142,38 @@ function wm.init()
   if data then
     local ok, reg = pcall(NV.ser.load, data)
     if ok and type(reg) == "table" then wm.apps = reg end
+  end
+  -- позиции иконок рабочего стола (переживают перезагрузку)
+  local dcfg = NV.vfs.readAll(DESKTOP_CFG)
+  if dcfg then
+    local ok2, dt = pcall(NV.ser.load, dcfg)
+    if ok2 and type(dt) == "table" and type(dt.pos) == "table" then
+      wm.desktop.pos = dt.pos
+    end
+  end
+  -- материализуем позиции: сохранённые + раскладка по умолчанию без коллизий
+  do
+    local occupied = {}
+    for name, pos in pairs(wm.desktop.pos) do
+      if pos and pos.col and pos.row then
+        occupied[pos.col .. ":" .. pos.row] = name
+      end
+    end
+    local idx = 0
+    for _, a in ipairs(wm.apps) do
+      if a.icon ~= false then
+        if not wm.desktop.pos[a.name] then
+          local cols, rows = wm.gridSize()
+          local col, row
+          repeat
+            col, row = idx % cols, math.floor(idx / cols) % rows
+            idx = idx + 1
+          until not occupied[col .. ":" .. row]
+          wm.desktop.pos[a.name] = { col = col, row = row }
+        end
+        idx = idx + 1
+      end
+    end
   end
   wm.tickClock()
 end
@@ -344,23 +473,37 @@ function wm.compose()
     if y % 4 == 0 then bg = T.panel end
     scr.rows[y] = { { x = 1, s = (" "):rep(sw), fg = T.panelTx, bg = bg } }
   end
-  -- водяной знак (версия - из NV.version, не дублируем вручную)
-  scr:put(2, 2, U.sub("NovaOS " .. tostring(NV.version or "1.0.0"), 1, sw),
-    T.desktopTx, T.desktop)
-  -- иконки приложений (2 колонки): рамка стальная, значок - янтарный
-  local iy = 4
-  for i, app in ipairs(wm.apps) do
+  -- водяной знак (версия - из NV.version) в правом нижнем углу стола:
+  -- верхние клетки заняты плитками иконок
+  scr:put(sw - 14, sh - tbH - 2, U.sub("NovaOS " ..
+    tostring(NV.version or "1.0.0"), 1, sw), T.desktopTx, T.desktop)
+  -- иконки-плитки: пиктограмма + название под ней (геометрия = wm.iconRect)
+  for _, app in ipairs(wm.apps) do
     if app.icon ~= false then
-      local col = ((i - 1) % 2) * 16 + 2
-      local rowY = iy + math.floor((i - 1) / 2) * 3
+      local r = wm.iconRect(app)
+      local dragging = wm.iconDrag and wm.iconDrag.app == app
+      local px, py = r.x, r.y
+      if dragging and wm.iconDrag.px then px, py = wm.iconDrag.px, wm.iconDrag.py end
       local label = NV.loc.t(app.key or app.name)
-      local lw = math.max(8, U.len(label) + 2)
-      scr:put(col, rowY, "+" .. ("="):rep(lw) .. "+", T.panelTx, T.desktop)
-      scr:put(col, rowY + 1, "| ", T.panelTx, T.desktop)
-      scr:put(col + 2, rowY + 1, app.icon, T.accent, T.desktop)
-      scr:put(col + 3, rowY + 1, " " ..
-        padEnd(U.sub(label, 1, lw - 5), lw - 4) .. " |", T.panelTx, T.desktop)
-      scr:put(col, rowY + 2, "+" .. ("="):rep(lw) .. "+", T.panelTx, T.desktop)
+      local art = ICONS[app.name] or ICON_FALLBACK
+      -- при переносе плитка подсвечивается
+      local afg = dragging and T.accentTx or T.accent
+      local abg = dragging and T.accent or T.desktop
+      for i = 1, 3 do
+        local line = art[i] or ""
+        local pad = math.floor((ICON_W - U.len(line)) / 2)
+        if pad < 0 then pad = 0 end
+        scr:put(px + pad, py + i - 1, line, afg, abg)
+      end
+      local lfg = dragging and T.accentTx or T.panelTx
+      local lbg = dragging and T.accent or T.desktop
+      local lw = U.len(label)
+      if lw > ICON_W then
+        label = U.sub(label, 1, ICON_W)
+        scr:put(px, py + 3, label, lfg, lbg)
+      else
+        scr:put(px + math.floor((ICON_W - lw) / 2), py + 3, label, lfg, lbg)
+      end
     end
   end
   -- окна
@@ -384,6 +527,8 @@ function wm.compose()
   if wm.cursor.visible then
     scr:put(wm.cursor.x, wm.cursor.y, getCursorGlyph(), T.accentTx, T.accent)
   end
+  -- растеризация готового кадра в клеточный буфер (для спан-диффа flush)
+  V.screen.rasterize()
 end
 
 function wm.drawWindow(scr, win)
@@ -588,24 +733,41 @@ function wm.mouse(typ, x, y, button, player)
         return -- нижняя сторона рамки: поглощаем, на стол не пропускаем
       end
     end
-    -- 4) иконки рабочего стола. Зона клика = ровно нарисованная рамка
-    -- (раньше зона была 16 колонок - шире рисунка, ощущалось как "кнопки
-    -- не там, где нарисованы").
-    for i, app in ipairs(wm.apps) do
+    -- 4) иконки-плитки: зона клика = ровно нарисованная плитка
+    -- (геометрия из wm.iconRect - та же функция, что рисует). Захват
+    -- плитки не запускает приложение сразу: клик без переноса = запуск,
+    -- перенос = смена позиции (сохраняется в desktop.cfg).
+    for _, app in ipairs(wm.apps) do
       if app.icon ~= false then
-        local col = ((i - 1) % 2) * 16 + 2
-        local rowY = 4 + math.floor((i - 1) / 2) * 3
-        local label = NV.loc.t(app.key or app.name)
-        local lw = math.max(8, U.len(label) + 2)
-        if x >= col and x <= col + lw + 1
-          and y >= rowY and y <= rowY + 2 then
+        local r = wm.iconRect(app)
+        if x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h then
           NV.drv_snd.sfx("click")
-          wm.launch(app.name)
+          wm.iconDrag = { app = app, dx = x - r.x, dy = y - r.y,
+            ox = r.x, oy = r.y, px = r.x, py = r.y, moved = false }
           return
         end
       end
     end
   elseif typ == "drag" then
+    -- сначала плитка иконки, потом окно
+    if wm.iconDrag then
+      local d2 = V.main
+      local nx = math.max(1, math.min(x - wm.iconDrag.dx, d2.w - ICON_W))
+      local ny = math.max(1, math.min(y - wm.iconDrag.dy,
+        d2.h - wm.taskbarH - ICON_H))
+      wm.iconDrag.px, wm.iconDrag.py = nx, ny
+      if nx ~= wm.iconDrag.ox or ny ~= wm.iconDrag.oy then
+        wm.iconDrag.moved = true
+      end
+      -- троттлинг: не чаще 20 кадров/с - картинка ровнее, координаты
+      -- между перерисовками не теряются (копятся в px/py)
+      local now = computer.uptime()
+      if now - wm.lastDragRedraw >= 0.05 then
+        wm.lastDragRedraw = now
+        wm.frameDirty = true
+      end
+      return
+    end
     if wm.drag and wm.drag.win and not wm.drag.win.dead then
       local win = wm.drag.win
       local d2 = V.main
@@ -616,10 +778,31 @@ function wm.mouse(typ, x, y, button, player)
       if nx ~= win.x or ny ~= win.y then
         win.x, win.y = nx, ny
         wm.drag.moved = true
+        -- троттлинг перерисовки при переносе окна (см. блок иконок):
+        -- промежуточные события копятся в координатах, кадр - 20/с
+        local now = computer.uptime()
+        if now - wm.lastDragRedraw >= 0.05 then
+          wm.lastDragRedraw = now
+          wm.frameDirty = true
+        end
       end
     end
   elseif typ == "drop" then
+    if wm.iconDrag then
+      local d = wm.iconDrag
+      wm.iconDrag = nil
+      wm.frameDirty = true
+      if d.moved then
+        wm.snapIcon(d.app, d.px, d.py)
+        NV.drv_snd.sfx("click")
+      else
+        -- клик без переноса = запуск приложения
+        wm.launch(d.app.name)
+      end
+      return
+    end
     if wm.drag then
+      wm.frameDirty = true -- финальная позиция окна - гарантированный кадр
       if not wm.drag.moved then
         -- это был клик без переноса: уже обработан в touch
       end
