@@ -2,7 +2,7 @@
 -- Устанавливает окружение NV, грузит библиотеки, драйверы, запускает WM.
 local NV = {}
 _G.NV = NV
-NV.version = "1.1.0"
+NV.version = "1.2.0"
 
 -- ---------- Загрузка библиотек (без vfs, через component) ----------
 local function fsProxy(addr)
