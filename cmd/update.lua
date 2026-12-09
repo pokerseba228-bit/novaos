@@ -32,11 +32,21 @@ return function(sh, args, io)
       io.print(NV.loc.t("upd.checkfail", tostring(err)), NV.theme.err) return 1
     end
     local n = #check.diff.added + #check.diff.changed
-    local cmp = upd.versionCmp(check.version, upd.localVersion)
+    local cmp = check.cmp or upd.versionCmp(check.version, upd.localVersion)
     if cmp < 0 then
       io.print(NV.loc.t("upd.older", check.version), NV.theme.dimTx)
     elseif n == 0 then
       io.print(NV.loc.t("upd.uptodate", check.version), NV.theme.ok)
+      if check.healed then
+        io.print(NV.loc.t("upd.selfheal"), NV.theme.dimTx)
+      end
+    elseif cmp == 0 then
+      -- та же версия: расхождение манифеста не повод для переустановки,
+      -- но система сама восстановила манифест по файлам на диске
+      io.print(NV.loc.t("upd.samedrift", check.version, n), NV.theme.dimTx)
+      if check.healed then
+        io.print(NV.loc.t("upd.selfheal"), NV.theme.dimTx)
+      end
     else
       io.print(NV.loc.t("upd.available", check.version))
       for _, p in ipairs(check.diff.added) do
@@ -48,6 +58,7 @@ return function(sh, args, io)
       for _, p in ipairs(check.diff.removed) do
         io.print("  - " .. p, NV.theme.dimTx)
       end
+      io.print(NV.loc.t("upd.recommend"), NV.theme.warn)
     end
     return 0
   elseif cmd == "floppy" then
@@ -83,9 +94,12 @@ return function(sh, args, io)
       io.print(NV.loc.t("upd.checkfail", tostring(err)), NV.theme.err) return 1
     end
     local n = #check.diff.added + #check.diff.changed
-    local cmp = upd.versionCmp(check.version, upd.localVersion)
+    local cmp = check.cmp or upd.versionCmp(check.version, upd.localVersion)
     if n == 0 then
       io.print(NV.loc.t("upd.uptodate", check.version), NV.theme.ok)
+      if check.healed then
+        io.print(NV.loc.t("upd.selfheal"), NV.theme.dimTx)
+      end
       return 0
     end
     if cmp < 0 then
