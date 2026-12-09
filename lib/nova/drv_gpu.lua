@@ -97,6 +97,20 @@ function drv_gpu.getResolution(d)
   return d.w, d.h
 end
 
+-- Смена разрешения на лету (Настройки -> Дисплей): ставит режим GPU,
+-- пересоздаёт экранный canvas и сбрасывает клеточные буферы, затем
+-- уведомляет WM (drv_gpu.onResize) - окна и иконки перестраиваются.
+function drv_gpu.applyResolution(w, h)
+  local d = drv_gpu.main
+  if not d then return false end
+  if not drv_gpu.setResolution(d, w, h) then return false end
+  screen.canvas = newCanvas(d.w, d.h)
+  screen.cells = nil
+  screen.prev = nil
+  if drv_gpu.onResize then pcall(drv_gpu.onResize, d) end
+  return true
+end
+
 -- ---------- Canvas (сегментная модель) ----------
 -- canvas.rows[y] = { {x=,s=,fg=,bg=} ... } сегменты строки
 local canvasMt = {}
