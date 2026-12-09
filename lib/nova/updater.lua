@@ -94,6 +94,7 @@ function updater.autoCheck()
       ok = check ~= nil,
       version = check and check.version or nil,
       count = n,
+      healed = check and check.healed or false,
       err = check and nil or tostring(err),
     }
   end)
@@ -107,7 +108,7 @@ function updater.readManifest(text)
   for line in text:gmatch("([^\r\n]+)") do
     local mv = line:match("^#NOVAOS%s+(.+)$")
     if mv then ver = mv end
-    local p, s, a = line:match("^([^|#][^|]*)|(%d+)|(%d+)$")
+    local p, s, a = line:match("^([^|#][^|]*)|(\d+)|(\d+)$")
     if p then
       files[#files + 1] = { path = p, size = tonumber(s), adler = tonumber(a) }
     end
@@ -135,10 +136,30 @@ local PROTECTED = {
   ["/etc/nova/manifest.txt"] = true,
   ["/etc/nova/autorun.cfg"] = true,
   ["/etc/nova/radar.cfg"] = true,
+  ["/etc/nova/desktop.cfg"] = true, -- позиции иконок рабочего стола
 }
 
 local function notProtected(p)
   return not PROTECTED["/" .. p:gsub("^/", "")]
+end
+
+-- Самовосстановление локального манифеста по ФАКТИЧЕСКИМ файлам на диске.
+-- Лечит "чистая установка требует обновления, хотя версии совпадают":
+-- если манифест отсутствует (старый установщик) или разошёлся с диском,
+-- пересобираем его из содержимого файлов. Возвращает число записей.
+function updater.rebuildLocalManifest(remoteFiles)
+  local mfiles = {}
+  for _, f in ipairs(remoteFiles or {}) do
+    if notProtected(f.path) then
+      local data = NV.vfs.readAll("/" .. f.path:gsub("^/", ""))
+      if data then
+        mfiles[#mfiles + 1] = { path = f.path, size = #data,
+          adler = NV.pkg.adler32(data) }
+      end
+    end
+  end
+  updater.saveLocalManifest(updater.localVersion, mfiles)
+  return #mfiles
 end
 
 -- Сравнение манифестов: что менять
@@ -184,7 +205,22 @@ function updater.checkRemote(onProgress)
   if #files == 0 then return nil, NV.loc.t("upd.badmanifest") end
   local _, localFiles = updater.loadLocalManifest()
   local diff = updater.diff(localFiles, files)
-  return { version = ver, files = files, diff = diff }
+  local cmp = updater.versionCmp(ver, updater.localVersion)
+  -- САМОВОССТАНОВЛЕНИЕ: та же версия, но манифест расходится с сервером
+  -- (старый установщик без манифеста, сбой записи). Пересобираем манифест
+  -- по фактическим файлам на диске и пересчитываем расхождение: если после
+  -- этого совпадает - система была актуальна, и ложного "требует
+  -- обновиться" не появится.
+  local healed = false
+  local n0 = #diff.added + #diff.changed
+  if n0 > 0 and cmp == 0 then
+    updater.rebuildLocalManifest(files)
+    _, localFiles = updater.loadLocalManifest()
+    diff = updater.diff(localFiles, files)
+    healed = (#diff.added + #diff.changed) == 0
+  end
+  return { version = ver, files = files, diff = diff, cmp = cmp,
+    healed = healed }
 end
 
 -- Скачивание изменённых файлов в /var/stage

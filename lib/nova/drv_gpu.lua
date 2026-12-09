@@ -160,70 +160,72 @@ function canvasMt:box(x, y, w, h, fg, bg, double)
 end
 
 -- ---------- Экранный композит ----------
-screen = { canvas = nil, committed = {}, cursor = nil, pendingX = 1, pendingY = 1 }
+screen = { canvas = nil, cells = nil, prev = nil, cursor = nil,
+  pendingX = 1, pendingY = 1 }
 drv_gpu.screen = screen
 
 function screen.init(w, h)
   screen.canvas = newCanvas(w, h)
   screen.canvas:clear(nil, NV and NV.theme and NV.theme.desktop or 0x171a1e)
-  screen.committed = {}
+  screen.cells = nil
+  screen.prev = nil
 end
 
--- Наложение сегмента на список сегментов строки (painter's algorithm).
--- Детерминированно: обрезаем существующие сегменты, вставляем новый по x
--- (без сортировки - table.sort нестабилен и ломает z-порядок).
-local function overlayRow(row, seg)
-  local sx, ex = seg.x, seg.x + U.len(seg.s) - 1
-  local out = {}
-  local function push(a, str, fg, bg)
-    if U.len(str) > 0 then out[#out + 1] = { x = a, s = str, fg = fg, bg = bg } end
+-- ---------- Клеточный буфер (двойная буферизация за счёт RAM) ----------
+-- Экран = плоские массивы ячеек {символ, fg, bg}. Компоновка растеризует
+-- canvas в буфер, flush сравнивает его с закоммиченным кадром и отправляет
+-- ТОЛЬКО изменившиеся спаны ячеек. Раньше сравнение шло по строкам целиком:
+-- одна изменившаяся ячейка в середине строки перерисовывала всю строку.
+-- Цена - два буфера W*H ячеек в RAM (для 160x50 это ~48 тыс. записей,
+-- незаметно на фоне 64 МБ), выигрыш - меньше вызовов GPU, ровнее картинка.
+
+local function baseColors()
+  return (NV and NV.theme and NV.theme.contentTx) or 0xd7dde3,
+    (NV and NV.theme and NV.theme.desktop) or 0x171a1e
+end
+
+-- Растеризация canvas в клеточный буфер: сегменты строки красятся в
+-- порядке добавления (painter's algorithm), поздние перекрывают ранние.
+-- Строка раскладывается на символы по lead-байту UTF-8 (без вызовов utf8
+-- на каждую ячейку - это горячий путь).
+function screen.rasterize()
+  local d = drv_gpu.main
+  local src = screen.canvas
+  if not d or not src then return end
+  local w, h = d.w, d.h
+  local cells = screen.cells
+  if not cells or cells.w ~= w or cells.h ~= h then
+    cells = { w = w, h = h, ch = {}, fg = {}, bg = {} }
+    screen.cells = cells
   end
-  for _, old in ipairs(row) do
-    local ox = old.x
-    local olen = U.len(old.s)
-    local oe = ox + olen - 1
-    if oe < sx or ox > ex then
-      out[#out + 1] = old -- вне зоны наложения
-    else
-      if ox < sx then
-        push(ox, U.sub(old.s, 1, sx - ox), old.fg, old.bg)
-      end
-      if oe > ex then
-        push(ex + 1, U.sub(old.s, ex - ox + 2, olen), old.fg, old.bg)
+  local baseFg, baseBg = baseColors()
+  local ch, fg, bg = cells.ch, cells.fg, cells.bg
+  for i = 1, w * h do
+    ch[i], fg[i], bg[i] = " ", baseFg, baseBg
+  end
+  for y = 1, h do
+    local row = src.rows[y]
+    if row then
+      local rowBase = (y - 1) * w
+      for _, seg in ipairs(row) do
+        local s = seg.s
+        local cx = seg.x
+        local pos, blen = 1, #s
+        while pos <= blen and cx <= w do
+          local b = s:byte(pos)
+          local nb = (b < 0x80) and 1 or (b < 0xE0) and 2
+            or (b < 0xF0) and 3 or 4
+          local i = rowBase + cx - 1
+          ch[i] = s:sub(pos, pos + nb - 1)
+          fg[i] = seg.fg or baseFg
+          bg[i] = seg.bg or baseBg
+          cx = cx + 1
+          pos = pos + nb
+        end
       end
     end
   end
-  -- вставляем новый сегмент в отсортированную позицию
-  local idx = #out + 1
-  for i, s2 in ipairs(out) do
-    if s2.x > seg.x then idx = i break end
-  end
-  table.insert(out, idx, { x = sx, s = seg.s, fg = seg.fg, bg = seg.bg })
-  return out
 end
-
--- Слияние строки: painter's algorithm (порядок вставки = z-порядок),
--- затем склейка соседних сегментов с одинаковыми цветами.
-local function mergeRow(row, w, baseFg, baseBg)
-  local acc = { { x = 1, s = (" "):rep(w), fg = baseFg, bg = baseBg } }
-  for _, seg in ipairs(row) do
-    acc = overlayRow(acc, seg)
-  end
-  local merged = {}
-  for _, s in ipairs(acc) do
-    local last = merged[#merged]
-    if last and s.fg == last.fg and s.bg == last.bg
-      and last.x + U.len(last.s) == s.x then
-      last.s = last.s .. s.s
-    else
-      merged[#merged + 1] = { x = s.x, s = s.s, fg = s.fg, bg = s.bg }
-    end
-  end
-  return merged
-end
-
--- Компоновка: фон -> окна (z-порядок) -> таскбар -> курсор
-screen.compose = nil -- устанавливает wm.lua (замыкание с окнами)
 
 -- ---------- Вывод ----------
 local function emitFill(d, x, y, len, ch, fg, bg)
@@ -240,49 +242,80 @@ local function emitText(d, x, y, s, fg, bg)
   return 2
 end
 
--- flush: сравнение с committed, вывод изменённых сегментов.
--- maxCalls - бюджет вызовов за раз; возвращает false если не всё выведено
+-- flush: сравнение клеток с закоммиченным кадром, вывод изменённых спанов.
+-- maxCalls - бюджет вызовов GPU за раз; возвращает false, если не всё
+-- выведено (остаток - при следующем вызове: коммит послойный, по спанам,
+-- поэтому частичный flush корректен).
 function screen.flush(d, maxCalls)
   d = d or drv_gpu.main
   if not d then return true end
   maxCalls = maxCalls or 240
-  local calls = 0
+  local cur = screen.cells
+  if not cur or cur.w ~= d.w or cur.h ~= d.h then
+    -- кадр ещё не растеризован / сменилось разрешение: нечего выводить
+    return true
+  end
   local w, h = d.w, d.h
-  local baseFg = (NV and NV.theme and NV.theme.contentTx) or 0xd7dde3
-  local baseBg = (NV and NV.theme and NV.theme.desktop) or 0x171a1e
+  local prev = screen.prev
+  if not prev or prev.w ~= w or prev.h ~= h then
+    prev = { w = w, h = h, ch = {}, fg = {}, bg = {} }
+    screen.prev = prev
+  end
+  local cch, cfg, cbg = cur.ch, cur.fg, cur.bg
+  local pch, pfg, pbg = prev.ch, prev.fg, prev.bg
+  local calls = 0
   for y = 1, h do
-    local src = screen.canvas.rows[y]
-    local merged = (src and #src > 0) and mergeRow(src, w, baseFg, baseBg)
-      or { { x = 1, s = (" "):rep(w), fg = baseFg, bg = baseBg } }
-    local prev = screen.committed[y]
-    local changed = not prev or #prev ~= #merged
-    if not changed then
-      for i, s in ipairs(merged) do
-        local p = prev[i]
-        if not p or p.x ~= s.x or p.s ~= s.s or p.fg ~= s.fg or p.bg ~= s.bg then
-          changed = true
-          break
-        end
-      end
-    end
-    if changed then
-      local rowDone = true
-      for _, s in ipairs(merged) do
-        local isSpaces = s.s:find("%S") == nil
-        if isSpaces then
-          calls = calls + emitFill(d, s.x, y, U.len(s.s), " ", s.fg, s.bg)
-        else
-          calls = calls + emitText(d, s.x, y, s.s, s.fg, s.bg)
-        end
-        if calls >= maxCalls then
-          rowDone = false
-          break
-        end
-      end
-      if rowDone then
-        screen.committed[y] = merged
+    local rowBase = (y - 1) * w
+    local x = 1
+    while x <= w do
+      local i = rowBase + x - 1
+      if cch[i] == pch[i] and cfg[i] == pfg[i] and cbg[i] == pbg[i] then
+        x = x + 1
       else
-        return false -- строка не докоммичена, будет повторена при следующем flush
+        -- граница изменённого спана (до первой совпавшей ячейки)
+        local xEnd = x
+        while xEnd <= w do
+          local k = rowBase + xEnd - 1
+          if cch[k] == pch[k] and cfg[k] == pfg[k] and cbg[k] == pbg[k] then
+            break
+          end
+          xEnd = xEnd + 1
+        end
+        -- прогонами одинаковых цветов внутри спана
+        local sx = x
+        while sx < xEnd do
+          local si = rowBase + sx - 1
+          local fg0, bg0 = cfg[si], cbg[si]
+          local gx = sx + 1
+          while gx < xEnd and cfg[rowBase + gx - 1] == fg0
+            and cbg[rowBase + gx - 1] == bg0 do
+            gx = gx + 1
+          end
+          local len = gx - sx
+          -- одинаковый символ на всём прогоне -> fill (1 вызов вместо set)
+          local ch0 = cch[si]
+          local uniform = true
+          for t = 1, len - 1 do
+            if cch[si + t] ~= ch0 then uniform = false break end
+          end
+          if uniform then
+            calls = calls + emitFill(d, sx, y, len, ch0, fg0, bg0)
+          else
+            local parts = {}
+            for t = 0, len - 1 do parts[#parts + 1] = cch[si + t] end
+            calls = calls + emitText(d, sx, y, table.concat(parts), fg0, bg0)
+          end
+          -- коммит спана в prev
+          for t = 0, len - 1 do
+            local k = si + t
+            pch[k], pfg[k], pbg[k] = cch[k], cfg[k], cbg[k]
+          end
+          sx = gx
+          if calls >= maxCalls then
+            return false -- бюджет исчерпан, продолжим при следующем вызове
+          end
+        end
+        x = xEnd
       end
     end
   end
@@ -290,7 +323,7 @@ function screen.flush(d, maxCalls)
 end
 
 function screen.invalidate()
-  screen.committed = {}
+  screen.prev = nil -- следующий flush перерисует весь кадр
 end
 
 -- ---------- Прямой вывод на второй дисплей (панель) ----------
@@ -323,7 +356,8 @@ function drv_gpu.rescan()
   drv_gpu.scan()
   if drv_gpu.main then
     if drv_gpu.main.screen ~= oldMain then
-      screen.committed = {}
+      screen.cells = nil
+      screen.prev = nil
     end
     screen.canvas.w = drv_gpu.main.w
     screen.canvas.h = drv_gpu.main.h
