@@ -2,7 +2,7 @@
 -- Устанавливает окружение NV, грузит библиотеки, драйверы, запускает WM.
 local NV = {}
 _G.NV = NV
-NV.version = "1.2.0"
+NV.version = "1.4.0"
 
 -- ---------- Загрузка библиотек (без vfs, через component) ----------
 local function fsProxy(addr)
@@ -145,6 +145,11 @@ NV.wm.init()
 NV.ui.init()
 NV.shell.init()
 NV.updater.init()
+-- Сохранённое разрешение экрана (Настройки -> Дисплей): применяем до
+-- первого кадра, чтобы рабочий стол сразу появился в выбранном размере.
+if tonumber(NV.cfg.resW) and tonumber(NV.cfg.resH) then
+  NV.drv_gpu.applyResolution(tonumber(NV.cfg.resW), tonumber(NV.cfg.resH))
+end
 -- Автопроверка актуальности сборки при запуске компьютера: фоновый
 -- процесс, результат сразу виден в центре обновлений (NV.updater.lastCheck)
 NV.updater.autoCheck()
@@ -234,23 +239,42 @@ local function klog(msg)
 end
 NV.klog = klog
 
+-- частота кадров (Настройки -> Дисплей): период ожидания сигнала =
+-- 1/fps. Меньше fps - меньше траты бюджета процессора, выше - плавнее.
+local function pumpTimeout()
+  local fps = tonumber(NV.cfg.fps) or 20
+  if fps < 5 then fps = 5 end
+  if fps > 60 then fps = 60 end
+  return 1 / fps
+end
+
 while true do
   local ok, err = pcall(function()
-    NV.ev.pump(0.05)
+    -- ГЛАВНОЕ ПРАВИЛО ГЛАДКОЙ ОТРИСОВКИ: пока предыдущий кадр не
+    -- докоммичен на экран (pendingFlush), НОВЫЙ кадр не компонуем.
+    -- Раньше compose() перезаписывал клеточный буфер в середине
+    -- коммита: верх экрана показывал старый кадр, низ - новый,
+    -- что выглядело как "разрыв" окна при перетаскивании. Пока кадр
+    -- не слит, ожидание сигнала нулевое - сливаем без пауз.
+    if NV.wm.pendingFlush then
+      NV.ev.pump(0)
+      NV.kern.fireTimers()
+      if NV.drv_gpu.screen.flush(NV.drv_gpu.main, 480) then
+        NV.wm.pendingFlush = false
+      end
+      return
+    end
+    NV.ev.pump(pumpTimeout())
     NV.kern.fireTimers()
     NV.kern.step()
     -- Перерисовка ТОЛЬКО при изменениях: полный compose+flush каждые
     -- 50мс на настоящем T3 CPU съедал бюджет машины - интерфейс
     -- выглядел замёрзшим, ввод отвечал с задержкой в секунды.
-    if NV.wm.pendingFlush or NV.wm.needsFrame() then
-      if NV.wm.needsFrame() then
-        NV.wm.frameDirty = false
-        NV.wm.compose()
-      end
+    if NV.wm.needsFrame() then
+      NV.wm.frameDirty = false
+      NV.wm.compose()
       if not NV.drv_gpu.screen.flush(NV.drv_gpu.main, 240) then
         NV.wm.pendingFlush = true
-      else
-        NV.wm.pendingFlush = false
       end
     end
     errCount = 0
