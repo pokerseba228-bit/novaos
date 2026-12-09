@@ -108,7 +108,7 @@ function updater.readManifest(text)
   for line in text:gmatch("([^\r\n]+)") do
     local mv = line:match("^#NOVAOS%s+(.+)$")
     if mv then ver = mv end
-    local p, s, a = line:match("^([^|#][^|]*)|(\d+)|(\d+)$")
+    local p, s, a = line:match("^([^|#][^|]*)|(%d+)|(%d+)$")
     if p then
       files[#files + 1] = { path = p, size = tonumber(s), adler = tonumber(a) }
     end
