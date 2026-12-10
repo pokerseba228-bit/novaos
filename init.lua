@@ -2,12 +2,20 @@
 -- Устанавливает окружение NV, грузит библиотеки, драйверы, запускает WM.
 local NV = {}
 _G.NV = NV
-NV.version = "1.5.0"
+NV.version = "1.5.1"
 
 -- ---------- Загрузка библиотек (без vfs, через component) ----------
+-- Прокси компонента с проверкой типа: гонка окружения/сбой hotplug может
+-- вернуть мусор вместо прокси - индексация такого объекта роняла загрузку
+-- ('function' object has no attribute ...). Индекс метода - ВНУТРИ pcall.
 local function fsProxy(addr)
   local ok, p = pcall(component.proxy, addr)
-  if ok then return p end
+  -- проверка ТИПА: мусор ('function' от сбоя окружения/hotplug) отбраковывается
+  -- сразу, а индексы методов вызывающий код делает через pcall-замыкания
+  if ok and p and (type(p) == "table" or type(p) == "userdata") then
+    return p
+  end
+  return nil
 end
 
 -- ВЫБОР СИСТЕМНОГО ДИСКА. Адрес загрузки - только подсказка: реальный
@@ -16,17 +24,21 @@ end
 -- жёстких перезагрузок/переткания дисков init.lua мог открыть чужой
 -- диск и упасть с "missing lib utf8" (синий экран).
 local function isNovaDisk(p)
-  if not p or not p.exists then return false end
-  local ok1, a = pcall(p.exists, "/lib/nova/utf8.lua")
-  local ok2, b = pcall(p.exists, "/etc/nova/version")
+  if not p then return false end
+  -- индексы p.exists - внутри pcall-замыканий: мусорный прокси не роняет
+  -- выбор диска, просто отбраковывается
+  local ok1, a = pcall(function() return p.exists("/lib/nova/utf8.lua") end)
+  local ok2, b = pcall(function() return p.exists("/etc/nova/version") end)
   return ok1 and a == true and ok2 and b == true
 end
 
 local bootAddr = nil
 for a in component.list("eeprom") do
   local p = fsProxy(a)
-  if p and p.getData then
-    local ok, d = pcall(p.getData)
+  if p then
+    -- getData - внутри замыкания: индекс на мусорном прокси вне pcall
+    -- раньше ронял всю загрузку
+    local ok, d = pcall(function() return p:getData() end)
     -- в data может быть и URL netboot'а - годится только hex-адрес диска
     if ok and type(d) == "string" and d:match("^%x%x") then bootAddr = d end
   end
@@ -42,8 +54,8 @@ if not sys then
   for a in component.list("filesystem") do
     local p = fsProxy(a)
     if p and isNovaDisk(p) then
-      local ok, cap = pcall(p.spaceTotal)
-      cap = (ok and cap) or 0
+      local ok, cap = pcall(function() return p:spaceTotal() end)
+      cap = (ok and tonumber(cap)) or 0
       if not best or cap > bestCap then best, bestCap, bootAddr = p, cap, a end
     end
   end
@@ -57,6 +69,44 @@ if not sys then
   end
 end
 if not sys then error("NovaOS: no system disk found") end
+
+-- ---------- ДИАГНОСТИКА ЗАГРУЗКИ (PHASE 2 отчёта diag) ----------
+-- Флаг /var/diag.flag ставит команда diag перед перезагрузкой: тогда
+-- каждый этап загрузки дописывает в /var/diag_report.txt строку
+-- "время от подачи питания + свободная ОЗУ + стадия". Всё в pcall:
+-- диагностика не имеет права сломать загрузку.
+local diagFlag = false
+local diagT0 = computer.uptime()
+local NBT0 = _G.NBT0 -- маркер из BIOS: время от подачи питания
+pcall(function() diagFlag = sys.exists("/var/diag.flag") end)
+local function dlog(stage)
+  if not diagFlag then return end
+  pcall(function()
+    local t0 = (type(NBT0) == "number") and NBT0 or diagT0
+    local h = sys.open("/var/diag_report.txt", "a")
+    if h then
+      sys.write(h, string.format("boot %6.2fs mem=%5dKB %s\n",
+        computer.uptime() - t0, math.floor(computer.freeMemory() / 1024),
+        stage))
+      sys.close(h)
+    end
+  end)
+end
+if diagFlag then
+  pcall(function()
+    local h = sys.open("/var/diag_report.txt", "a")
+    if h then
+      sys.write(h, "\n===== PHASE 2: LOG ЗАГРУЗКИ (от подачи питания) =====\n")
+      if type(NBT0) == "number" then
+        sys.write(h, string.format("boot %6.2fs BIOS: banner+поиск диска -> init.lua\n",
+          diagT0 - NBT0))
+      end
+      sys.close(h)
+    end
+  end)
+  dlog("init.lua: системный диск найден")
+end
+NV.dlog = dlog
 
 local libCache = {}
 function NV.loadLib(name)
@@ -110,9 +160,11 @@ NV.updater = NV.loadLib("updater")
 NV.shell = NV.loadLib("shell")
 NV.data = NV.loadLib("data")
 NV.swap = NV.loadLib("swap")
+NV.diag = NV.loadLib("diag")
 
 -- ---------- VFS и конфигурация ----------
 NV.vfs.init(bootAddr)
+dlog("vfs: смонтировано=" .. tostring(#NV.vfs.mounts))
 local cfg = { lang = "ru", volume = 1.0, theme = "dark" }
 do
   local data = NV.vfs.readAll("/etc/nova/nova.cfg")
@@ -135,10 +187,13 @@ NV.L = function(key, ...) return NV.loc.t(key, ...) end
 
 -- тема оформления (dark/light) - до первого кадра WM
 NV.theme.init(cfg)
+dlog("cfg+locale+theme: ok")
 
 -- ---------- Драйверы ----------
 NV.drv_gpu.scan()
 NV.drv_input.install()
+dlog("gpu+input: " .. (NV.drv_gpu.main and
+  (NV.drv_gpu.main.w .. "x" .. NV.drv_gpu.main.h) or "нет дисплея"))
 
 -- ---------- КАРТА ДАННЫХ - обязательный компонент ОС ----------
 -- Используется для: sha256-проверки целостности системных файлов при
@@ -163,6 +218,7 @@ local function bootLines(lines, warn)
 end
 
 if not NV.data.init() and not cfg.nodatacard then
+  dlog("data card: НЕТ, ожидание вставки")
   bootLines({ NV.loc.t("boot.nodata"), NV.loc.t("boot.nodata2") }, true)
   local have = false
   while not have do
@@ -177,6 +233,8 @@ if not NV.data.init() and not cfg.nodatacard then
   end
   bootLines({ NV.loc.t("boot.dataok") })
 end
+dlog("data card: " .. (NV.data.dev and ("tier-маска=" .. NV.data.tier)
+  or (cfg.nodatacard and "обход (nodatacard)" or "отсутствует")))
 NV.drv_snd.scan()
 NV.drv_snd.setTotalVolume(cfg.volume or 1.0)
 NV.drv_net.scan()
@@ -186,14 +244,18 @@ NV.ui.init()
 NV.shell.init()
 NV.updater.init()
 NV.swap.init()
+dlog("wm/ui/shell/updater/swap init: ok")
 -- Сохранённое разрешение экрана (Настройки -> Дисплей): применяем до
 -- первого кадра, чтобы рабочий стол сразу появился в выбранном размере.
 if tonumber(NV.cfg.resW) and tonumber(NV.cfg.resH) then
   NV.drv_gpu.applyResolution(tonumber(NV.cfg.resW), tonumber(NV.cfg.resH))
+  dlog("display: применено разрешение " .. NV.cfg.resW .. "x" .. NV.cfg.resH)
 end
 -- Автопроверка актуальности сборки при запуске компьютера: фоновый
 -- процесс, результат сразу виден в центре обновлений (NV.updater.lastCheck)
 NV.updater.autoCheck()
+dlog("updater: автопроверка запущена (url=" ..
+  tostring(NV.updater.cfg and NV.updater.cfg.url or "") .. ")")
 
 -- ---------- ЦЕЛОСТНОСТЬ СИСТЕМНЫХ ФАЙЛОВ (карта данных) ----------
 -- sha256 ядра против эталона /etc/nova/hash.txt (генерирует mkpkg.py).
@@ -202,7 +264,7 @@ if NV.data.dev and not cfg.nodatacard then
   local res = NV.data.verifyIntegrity({
     "init.lua", "lib/nova/kern.lua", "lib/nova/wm.lua",
     "lib/nova/drv_gpu.lua", "lib/nova/drv_input.lua",
-    "lib/nova/data.lua",
+    "lib/nova/data.lua", "lib/nova/diag.lua",
   })
   if not res.ok then
     local badn = #res.bad
@@ -223,8 +285,10 @@ if NV.data.dev and not cfg.nodatacard then
     end)
     computer.beep(220, 0.3)
     computer.pullSignal(2.5) -- пауза, чтобы надпись успели прочитать
+    dlog("integrity: ПРОВАЛ (" .. table.concat(res.bad, ", ") .. ")")
   else
     bootLines({ NV.loc.t("boot.integrity", res.checked) })
+    dlog("integrity: ok (" .. tostring(res.checked) .. " файлов)")
   end
 end
 
@@ -253,6 +317,7 @@ NV.ev.on("component_removed", function(_, addr, ctype)
     NV.drv_snd.scan()
   end
 end)
+dlog("hw-события подключены")
 
 -- ---------- Панель на втором мониторе ----------
 if NV.drv_gpu.panel then
@@ -286,6 +351,7 @@ if NV.drv_gpu.panel then
       NV.kern.aliveCount(), wm2.clockStr), t.dimTx, t.desktop)
   end)
 end
+dlog("panel: таймер 2с (если есть второй дисплей)")
 
 -- ---------- Автозапуск ----------
 NV.drv_snd.sfx("boot")
@@ -293,11 +359,30 @@ local autoRun = NV.vfs.readAll("/etc/nova/autorun.cfg")
 if autoRun then
   local ok, t = pcall(NV.ser.load, autoRun)
   if ok and type(t) == "table" then
+    local launched = {}
     for _, name in ipairs(t) do
       NV.wm.launch(name)
+      launched[#launched + 1] = name
     end
+    dlog("autorun: " .. table.concat(launched, ","))
   end
 end
+
+-- ---------- АВТОФИНАЛИЗАЦИЯ ДИАГНОСТИКИ (PHASE 3) ----------
+-- Если команда diag поставила флаг: дописываем в отчёт состояние
+-- свежезагруженной системы + бенчмарки, снимаем флаг и сообщаем
+-- пользователю через диалог. Дальше ОС работает как обычно.
+pcall(function()
+  if NV.diag and NV.diag.autorun() then
+    dlog("diag: отчёт финализирован (PHASE 3 дописана, флаг снят)")
+    pcall(computer.beep, 880, 0.1)
+    pcall(function()
+      NV.wm.alert("Диагностика завершена. Отчёт: /var/diag_report.txt " ..
+        "(посмотреть: cat /var/diag_report.txt)")
+    end)
+  end
+end)
+dlog("main loop start")
 
 -- ---------- Главный цикл ----------
 local errCount = 0
