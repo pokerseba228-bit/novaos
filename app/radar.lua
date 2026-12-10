@@ -441,7 +441,7 @@ function radar.init(win)
 
   -- Отправка одного столбца: очистка старого + заливка нового
   local function holoColumn(w, hx, hz, top, col)
-    if hx < 1 or hx > HW or hz < 1 or hz > HD then return false end
+    if hx < 1 or hx > HW or hz < 1 or hz > HD then return end
     local key = hx * 64 + hz
     local sent = w.holoSent[key]
     if sent and sent.top == top and sent.col == col then return false end
