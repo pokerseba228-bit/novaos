@@ -2,7 +2,7 @@
 -- Устанавливает окружение NV, грузит библиотеки, драйверы, запускает WM.
 local NV = {}
 _G.NV = NV
-NV.version = "1.4.0"
+NV.version = "1.5.0"
 
 -- ---------- Загрузка библиотек (без vfs, через component) ----------
 local function fsProxy(addr)
@@ -108,6 +108,8 @@ NV.pkg = NV.loadLib("pkg")
 NV.tune = NV.loadLib("tune")
 NV.updater = NV.loadLib("updater")
 NV.shell = NV.loadLib("shell")
+NV.data = NV.loadLib("data")
+NV.swap = NV.loadLib("swap")
 
 -- ---------- VFS и конфигурация ----------
 NV.vfs.init(bootAddr)
@@ -137,6 +139,44 @@ NV.theme.init(cfg)
 -- ---------- Драйверы ----------
 NV.drv_gpu.scan()
 NV.drv_input.install()
+
+-- ---------- КАРТА ДАННЫХ - обязательный компонент ОС ----------
+-- Используется для: sha256-проверки целостности системных файлов при
+-- каждой загрузке и deflate-сжатия зоны подкачки (см. lib/nova/data.lua,
+-- lib/nova/swap.lua). Без карты данных загрузка приостанавливается до
+-- её вставки (hotplug поддержан). Обход: "nodatacard" = true в nova.cfg.
+local function bootLines(lines, warn)
+  local d = NV.drv_gpu.main
+  if not d then return end
+  local ok, err = pcall(function()
+    d.gpu.setBackground(0x101317)
+    d.gpu.setForeground(0xd8dde3)
+    d.gpu.fill(1, 1, d.w, d.h, " ")
+    d.gpu.setForeground(warn and 0xe0b050 or 0x6fd070)
+    d.gpu.set(2, 2, "NovaOS " .. NV.version .. " boot")
+    d.gpu.setForeground(0xd8dde3)
+    for i, ln in ipairs(lines) do
+      d.gpu.set(2, 3 + i, tostring(ln):sub(1, d.w - 3))
+    end
+  end)
+  return ok, err
+end
+
+if not NV.data.init() and not cfg.nodatacard then
+  bootLines({ NV.loc.t("boot.nodata"), NV.loc.t("boot.nodata2") }, true)
+  local have = false
+  while not have do
+    local sig = { computer.pullSignal(0.5) }
+    if sig[1] == "component_added" and sig[3] == "data" then
+      have = NV.data.init()
+    elseif sig[1] == "key_down" then
+      -- аварийный обход: клавиша при старте - продолжить без карты
+      cfg.nodatacard = true
+      have = true
+    end
+  end
+  bootLines({ NV.loc.t("boot.dataok") })
+end
 NV.drv_snd.scan()
 NV.drv_snd.setTotalVolume(cfg.volume or 1.0)
 NV.drv_net.scan()
@@ -145,6 +185,7 @@ NV.wm.init()
 NV.ui.init()
 NV.shell.init()
 NV.updater.init()
+NV.swap.init()
 -- Сохранённое разрешение экрана (Настройки -> Дисплей): применяем до
 -- первого кадра, чтобы рабочий стол сразу появился в выбранном размере.
 if tonumber(NV.cfg.resW) and tonumber(NV.cfg.resH) then
@@ -153,6 +194,39 @@ end
 -- Автопроверка актуальности сборки при запуске компьютера: фоновый
 -- процесс, результат сразу виден в центре обновлений (NV.updater.lastCheck)
 NV.updater.autoCheck()
+
+-- ---------- ЦЕЛОСТНОСТЬ СИСТЕМНЫХ ФАЙЛОВ (карта данных) ----------
+-- sha256 ядра против эталона /etc/nova/hash.txt (генерирует mkpkg.py).
+-- Повреждённый диск/файлы после сбоя - видно сразу, до запуска WM.
+if NV.data.dev and not cfg.nodatacard then
+  local res = NV.data.verifyIntegrity({
+    "init.lua", "lib/nova/kern.lua", "lib/nova/wm.lua",
+    "lib/nova/drv_gpu.lua", "lib/nova/drv_input.lua",
+    "lib/nova/data.lua",
+  })
+  if not res.ok then
+    local badn = #res.bad
+    bootLines({
+      NV.loc.t("boot.hashwarn"),
+      table.concat(res.bad, ", "):sub(1, 200),
+      NV.loc.t("boot.hashlog"),
+    }, true)
+    pcall(function()
+      NV.vfs.mkdir("/var")
+      NV.vfs.mkdir("/var/log")
+      local f = NV.vfs.open("/var/log/integrity.log", "a")
+      if f then
+        f:write(string.format("[%8.2f] FAIL %s\n", computer.uptime(),
+          table.concat(res.bad, ", ")))
+        f:close()
+      end
+    end)
+    computer.beep(220, 0.3)
+    computer.pullSignal(2.5) -- пауза, чтобы надпись успели прочитать
+  else
+    bootLines({ NV.loc.t("boot.integrity", res.checked) })
+  end
+end
 
 -- Аппаратные события: монтирование и пересканирование
 NV.ev.on("component_added", function(_, addr, ctype)
@@ -259,7 +333,12 @@ while true do
     if NV.wm.pendingFlush then
       NV.ev.pump(0)
       NV.kern.fireTimers()
-      if NV.drv_gpu.screen.flush(NV.drv_gpu.main, 480) then
+      NV.kern.step() -- приложения продолжают тикать, пока кадр сливается
+      -- ввод (drag) ускоряет докоммит до одного прохода - иначе движение
+      -- окна подлагивает, пока недобитый кадр сливается частями
+      local uf = NV.wm.urgentFlush
+      NV.wm.urgentFlush = false
+      if NV.drv_gpu.screen.flush(NV.drv_gpu.main, uf and 100000 or 480) then
         NV.wm.pendingFlush = false
       end
       return
@@ -272,8 +351,15 @@ while true do
     -- выглядел замёрзшим, ввод отвечал с задержкой в секунды.
     if NV.wm.needsFrame() then
       NV.wm.frameDirty = false
+      local urgent = NV.wm.urgentFrame
+      NV.wm.urgentFrame = false
       NV.wm.compose()
-      if not NV.drv_gpu.screen.flush(NV.drv_gpu.main, 240) then
+      -- КАДРЫ ВВОДА - ЦЕЛИКОМ: drag/touch/клавиатура сливаются за один
+      -- проход без лимита вызовов GPU. Экран никогда не показывает
+      -- половину старого и половину нового кадра ("разрыв"). Обычные
+      -- кадры (радар, часы) - в лимите 240 вызовов.
+      local maxCalls = urgent and 100000 or 240
+      if not NV.drv_gpu.screen.flush(NV.drv_gpu.main, maxCalls) then
         NV.wm.pendingFlush = true
       end
     end
