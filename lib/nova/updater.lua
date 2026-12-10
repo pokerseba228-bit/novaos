@@ -318,6 +318,11 @@ function updater.applyStage(remoteFiles, removed, newVer, onFile)
     end
     updater.saveLocalManifest(updater.localVersion, mfiles)
   end
+  -- Эталон целостности (hash.txt) снят со СТАРЫХ файлов: после обновления
+  -- он гарантированно устарел. Снимаем, чтобы при следующей загрузке
+  -- data.verifyIntegrity создал новый эталон по фактическим файлам -
+  -- иначе каждое обновление показывает ложное "hash mismatch".
+  pcall(NV.vfs.remove, "/etc/nova/hash.txt")
   return applied
 end
 
@@ -415,6 +420,8 @@ function updater.applyEntries(entries, onFile)
     if onFile then pcall(onFile, applied) end
   end
   NV.vfs.writeAll(VERSION_FILE, updater.localVersion)
+  -- сброс устаревшего эталона целостности (см. applyStage)
+  pcall(NV.vfs.remove, "/etc/nova/hash.txt")
   return true, applied
 end
 
