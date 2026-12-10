@@ -49,8 +49,10 @@ function drv_gpu.scan()
       if not used then
         local ok = pcall(component.invoke, g, "bind", s)
         if ok then
-          local w, h = component.invoke(g, "maxResolution")
-          if w and (not bw or w > bw) then best, bw, bh = s, w, h end
+          -- pcall: гонка окружения/пропажа компонента не должна ронять
+          -- перечисление устройств при загрузке
+          local okw, w, h = pcall(component.invoke, g, "maxResolution")
+          if okw and w and (not bw or w > bw) then best, bw, bh = s, w, h end
         end
       end
     end

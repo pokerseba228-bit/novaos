@@ -25,9 +25,19 @@ end
 function drv_snd.scan()
   drv_snd.card, drv_snd.cardAddr = nil, nil
   for addr in component.list("sound") do
-    drv_snd.card = component.proxy(addr)
-    drv_snd.cardAddr = addr
-    break
+    local p = component.proxy(addr)
+    -- ОТБРАКОВКА МУСОРНОГО ПРОКСИ: на пути resume корутины гонка окружения
+    -- изредка подсовывает чужой объект (см. комментарий в oc_emu
+    -- component_proxy). Метод проверяем ВНУТРИ pcall-замыкания: индекс
+    -- самого pcall(drv_snd.card.setTotalVolume, ...) вычисляется ДО pcall
+    -- и при мусоре ронял всю загрузку.
+    local okp = false
+    if p then okp = pcall(function() return p.setTotalVolume ~= nil end) end
+    if okp then
+      drv_snd.card = p
+      drv_snd.cardAddr = addr
+      break
+    end
   end
   drv_snd.available = drv_snd.card ~= nil
 end
@@ -40,8 +50,10 @@ end
 
 function drv_snd.setTotalVolume(v)
   drv_snd.totalVolume = v or 1
-  if drv_snd.card then
-    pcall(drv_snd.card.setTotalVolume, drv_snd.totalVolume)
+  local card = drv_snd.card
+  if card then
+    -- индекс метода - внутри замыкания: мусорный прокси не роняет ОС
+    pcall(function() card:setTotalVolume(drv_snd.totalVolume) end)
   end
 end
 
@@ -77,9 +89,9 @@ function drv_snd.stopAll()
   local c = drv_snd.card
   if c then
     for ch = 1, 8 do
-      pcall(c.close, ch)
+      pcall(function() c:close(ch) end)
     end
-    pcall(c.process)
+    pcall(function() c:process() end)
   end
 end
 
