@@ -2,13 +2,30 @@
 -- с отмеченными сущностями, белый список в правой колонке, ползунок
 -- радиуса, вывод карты на голопроектор, сигнализация.
 --
+-- СИНХРОНИЗАЦИЯ С РЕАЛЬНЫМИ API (проверено по исходникам модов):
+--  * Computronics TileRadar: getEntities([range]) - ЕДИНСТВЕННЫЙ полный
+--    скан; каждый вызов = pause(0.5с) компьютера + энергия
+--    5.0*range*1.75. getPlayers/getMobs - тоже по 0.5с. Метода
+--    getEntitiesInDirection НЕ СУЩЕСТВУЕТ. Координаты x/y/z в ответе
+--    есть только если на сервере onlyOutputDistance=false.
+--  * OC Geolyzer (GTNH): scan(x, z, y, w, d, h), объём w*d*h <= 64,
+--    |коорд| <= 32. Порядок данных: y (внешний) -> z -> x (внутренний),
+--    воздух = ровно 0, блоки = твёрдость + шум. Пауз не даёт, ест
+--    энергию за вызов.
+--  * OC Hologram: 48x48x32 (x,z = 1..48, y = 1..32), tier2 - цвета
+--    0..3 + палитра; fill(x, z, [minY,] maxY, value) - столбец одним
+--    вызовом; setRaw(весь буфер строкой) с паузой 0.2с - не используем.
+--
 -- ПРОИЗВОДИТЕЛЬНОСТЬ (нагрузка уходит в ОЗУ):
---  * кэш карты в ОЗУ: рельеф сканируется ПО ОДНОЙ СТРОКЕ за тик
---    (геоанализатор), готовые пиксельные строки хранятся кэшем;
---  * скан сущностей радара - раз в cfg.radarScan секунд (по умолч. 2);
---  * двойной буфер голограммы 48x48x48 в ОЗУ: на проектор уходит
---    дифф (только изменившиеся воксели);
---  * перерисовка окна только при реальных изменениях (win.dirty).
+--  * скан сущностей: ОДИН getEntities за скан (одна аппаратная пауза
+--    0.5с вместо шести); getPlayers - только когда изменился состав
+--    сущностей; скан откладывается, если пользователь работает мышью;
+--  * карта: кэш в ОЗУ, рельеф - одна СТРОКА (4 полосы по 2 уровня
+--    объёмом GW*1*2<=64) за тик, сглаживание шума бегущим средним;
+--  * голограмма: двойной буфер КОЛОНОК в ОЗУ, на проектор уходят
+--    fill'ы только изменившихся столбцов (единицы вызовов);
+--  * снимок карты при закрытии уезжает в swap (HDD), при открытии
+--    возвращается - карта доступна сразу после запуска.
 local radar = {
   title = "Radar",
   name = "radar",
@@ -27,10 +44,14 @@ local RAMP = {
   { 9.90, 0xd8dde2 }, -- руда/обсидиан: светло-серый
 }
 local AIR_COL = 0x0d1116 -- пусто (небо): почти чёрный
-local GEO_MIN_H, GEO_HEIGHT = -4, 12 -- вертикальный столб скана гео
+-- Рельеф: вертикальный диапазон карты относительно геоанализатора.
+-- Полосы по 2 уровня объёмом GW*1*2 (лимит OC - 64).
+local BANDS = { 0, -2, -4, -6 } -- верхняя координата Y каждой полосы
+local BAND_H = 2
 local GEO_MIN, GEO_MAX, GEO_STEP = 8, 64, 8
-local GEO_HIST = 4   -- история замеров для сглаживания шума
-local GEO_REFRESH = 3.0 -- полный проход карты, с
+local GEO_ROW_RATE = 0.30  -- одна строка (4 скана) за тик, с
+local GEO_REFRESH = 4.0    -- полный проход карты, с
+local SOLID = 0.3          -- порог твёрдости (шум гео ниже)
 
 function radar.init(win)
   local U, T, UI = NV.utf8, NV.theme, NV.ui
@@ -42,19 +63,25 @@ function radar.init(win)
   win.entities = {}
   win.entNames = {}
   win.entityPos = {}
+  win.playerSet = {}   -- кэш классификации игроков (ОЗУ)
+  win.namesKey = nil
+  win.emptyStreak = 0
   win.range = 32
   win.alarmOn = false
   win.alarmActive = false
   win.flash = 0
   win.nextScan = 0
   win.nextGeo = 0
+  win.nextGeoFill = 0
   win.nextFlash = 0
+  win.lastMouse = 0
   win.geoQueue = {}
   win.mapRows = {}
-  win.geoVals = {}
-  win.geoHist = {}  -- [zi][xi] = история замеров (сглаживание шума гео)
+  win.geoVals = {}   -- [zi][xi] = твёрдость поверхности (для цвета)
+  win.geoH = {}      -- [zi][xi] = уровень поверхности 1..8 (для голо)
+  win.geoAvg = {}    -- [zi][xi][L] = {avg, n} - бегущее среднее по уровню
+  win.geoNote = nil
   win.holoOn = (win.holo ~= nil)
-  win.holoRaw = false
   win.dirOK = false
   win.entitiesMsg = nil
   if not win.radarProxy then
@@ -87,7 +114,8 @@ function radar.init(win)
     w.MAPX, w.MAPY = 1, 4
     w.MAPW = math.max(20, math.min(56, w.w - 26))
     w.MAPH = math.max(8, w.h - 6)
-    w.GW = math.max(8, math.floor(w.MAPW / 2)) -- 1 клетка карты = 2 пикселя
+    -- 1 клетка карты = 2 пикселя; ширина сетки <= 32 (лимит гео |x|<=32)
+    w.GW = math.max(8, math.min(32, math.floor(w.MAPW / 2)))
     w.GH = math.max(4, math.floor(w.MAPH / 2))
     w.RX = w.MAPW + 3
     w.RW = w.w - w.RX
@@ -101,7 +129,6 @@ function radar.init(win)
     w.SLy, w.SLx0 = 2, 5
     w.SLx1 = w.SLx0 + 30
     w.mapRows = {}
-    w.geoVals = {}
     w.geoQueue = {}
     for zi = 0, w.GH - 1 do w.geoQueue[#w.geoQueue + 1] = zi end
     -- тулбар: кнопки из локализации, зоны считаем один раз
@@ -165,6 +192,33 @@ function radar.init(win)
   end
   rebuildWlList(win)
 
+  -- ---------- снимок карты в swap (HDD): переживает закрытие окна ------
+  local function saveMapSnapshot(w)
+    if not NV.swap or not w.geo then return end
+    if not (w.geoVals and #w.geoVals > 0 and w.geoAvg and #w.geoAvg > 0) then
+      return
+    end
+    pcall(NV.swap.put, "radarmap", {
+      gw = w.GW, gh = w.GH,
+      vals = w.geoVals, h = w.geoH, avg = w.geoAvg,
+    })
+  end
+
+  local function loadMapSnapshot(w)
+    if not NV.swap or not w.geo then return end
+    local ok, snap = pcall(NV.swap.getTable, "radarmap")
+    if ok and type(snap) == "table" and snap.gw == w.GW and snap.gh == w.GH
+      and type(snap.vals) == "table" and type(snap.avg) == "table" then
+      w.geoVals = snap.vals
+      w.geoH = snap.h or {}
+      w.geoAvg = snap.avg
+      for zi = 0, w.GH - 1 do
+        if w.geoAvg[zi] then buildRowSegs(w, zi) end
+      end
+      w.holoNeed = true
+    end
+  end
+
   -- ---------- карта: цвет рельефа и пиксельные строки ----------
   local function rampColor(v)
     v = tonumber(v) or 0
@@ -178,7 +232,8 @@ function radar.init(win)
   -- Строка рельефа -> пиксельные сегменты (2 пиксельные строки на клетку).
   -- Сегменты кэшируются: paint просто копирует их в canvas - на экране
   -- карта не пересчитывается.
-  local function buildRowSegs(w, zi)
+  local buildRowSegs
+  buildRowSegs = function(w, zi)
     local vals = w.geoVals[zi]
     if not vals then return end
     for k = 0, 1 do
@@ -201,70 +256,77 @@ function radar.init(win)
     end
   end
 
-  -- Скан ОДНОЙ строки рельефа (вызывается из onTick не чаще 0.15 с)
+  -- Обновление бегущего среднего уровня L (1..8, 1 = y=-6, 8 = y=+1)
+  local function avgUpdate(w, zi, xi, L, v)
+    local row = w.geoAvg[zi]
+    if not row then row = {} w.geoAvg[zi] = row end
+    local col = row[xi]
+    if not col then col = {} row[xi] = col end
+    local cell = col[L]
+    if not cell then cell = { avg = v, n = 1 } col[L] = cell
+    else
+      local n = math.min(cell.n + 1, 8)
+      cell.avg = cell.avg + (v - cell.avg) / n
+      cell.n = n
+    end
+    return cell.avg
+  end
+
+  -- Скан ОДНОЙ строки рельефа: 4 полосы по 2 уровня (объём GW*1*2 <= 64).
+  -- Вызывается из onTick не чаще GEO_ROW_RATE. Пауз геоанализатор не
+  -- даёт - единственная цена: энергия за каждый вызов.
   local function scanGeoRow(w, zi)
     if not w.geo then return end
     local x0 = -(math.floor(w.GW / 2))
-    local z0 = -(math.floor(w.GH / 2))
-    local ok, res = pcall(w.geo.scan, x0, z0 + zi,
-      GEO_MIN_H, GEO_HEIGHT, w.GW, 1)
-    if not ok or type(res) ~= "table" then
-      -- старые geolyzer: scan(x, z, w, d)
-      ok, res = pcall(w.geo.scan, x0, z0 + zi, w.GW, 1)
-      if not ok or type(res) ~= "table" then return end
-    end
-    local vals = {}
-    for i = 1, w.GW do vals[i] = tonumber(res[i]) or 0 end
-    -- сглаживание шума геоанализатора: среднее по истории замеров
-    -- (история хранится в ОЗУ, из-за этого карта стабильна и не мигает)
-    local hist = w.geoHist[zi]
-    if not hist then hist = {} w.geoHist[zi] = hist end
-    for i = 1, w.GW do
-      local r = hist[i]
-      if not r then r = { p = 0 } hist[i] = r end
-      r.p = (r.p % GEO_HIST) + 1
-      r[r.p] = vals[i]
-      local sum, n = 0, 0
-      for k = 1, GEO_HIST do
-        local v = r[k]
-        if v then sum = sum + v n = n + 1 end
+    local z = -(math.floor(w.GH / 2)) + zi
+    local anyData = false
+    for _, bandY in ipairs(BANDS) do
+      local ok, res = pcall(w.geo.scan, x0, z, bandY, w.GW, 1, BAND_H)
+      if ok and type(res) == "table" and #res >= w.GW * BAND_H then
+        anyData = true
+        -- порядок OC/GTNH: y внешний -> z -> x внутренний;
+        -- для полосы h=2: индекс = xi + yi*GW + 1 (yi: 0=низ, 1=верх)
+        for xi = 1, w.GW do
+          for yi = BAND_H - 1, 0, -1 do
+            local v = tonumber(res[xi + yi * w.GW + 1]) or 0
+            local L = bandY + yi + 7 -- y=-6 -> 1 ... y=+1 -> 8
+            if L >= 1 and L <= 8 then
+              avgUpdate(w, zi, xi, L, v)
+            end
+          end
+        end
       end
-      if n > 0 then vals[i] = sum / n end
+    end
+    if not anyData then
+      w.geoNote = NV.loc.t("radar.geoenergy")
+      return
+    end
+    w.geoNote = nil
+    -- поверхность: самый верхний уровень со средней твёрдостью > SOLID
+    local rowAvg = w.geoAvg[zi]
+    local vals, hh = {}, {}
+    for xi = 1, w.GW do
+      local col = rowAvg and rowAvg[xi]
+      local topV, topL = nil, nil
+      if col then
+        for L = 8, 1, -1 do
+          local cell = col[L]
+          if cell and cell.avg > SOLID then topV, topL = cell.avg, L break end
+        end
+      end
+      vals[xi] = topV or 0
+      hh[xi] = topL
     end
     w.geoVals[zi] = vals
+    w.geoH[zi] = hh
     buildRowSegs(w, zi)
     w.holoNeed = true
     w.dirty = true
   end
 
   -- ---------- сущности радара ----------
-  -- Направления OC: 2=back(+z), 3=front(-z), 4=left(-x), 5=right(+x)
-  local function scanDirections(w)
-    local pos = {}
-    if not w.radarProxy then return pos, false end
-    local dirs = {
-      { side = 3, dx = 0,  dz = -1 },
-      { side = 2, dx = 0,  dz = 1 },
-      { side = 4, dx = -1, dz = 0 },
-      { side = 5, dx = 1,  dz = 0 },
-    }
-    local any = false
-    for _, d in ipairs(dirs) do
-      local ok, res = pcall(w.radarProxy.getEntitiesInDirection, d.side, w.range)
-      if ok and type(res) == "table" then
-        any = true
-        for _, e in ipairs(res) do
-          local name = tostring(type(e) == "table" and e.name or e)
-          local dist = tonumber(type(e) == "table" and e.distance or nil) or 0
-          local p = pos[name] or {}
-          if d.dx ~= 0 then p.dx = d.dx * dist else p.dz = d.dz * dist end
-          pos[name] = p
-        end
-      end
-    end
-    return pos, any
-  end
-
+  -- Computronics: ОДИН полный скан getEntities(range). Пауза 0.5с -
+  -- аппаратная, её нельзя убрать, но её теперь одна за скан.
   local function scanEntities(w)
     if not w.radarProxy then return end
     local ok, res = pcall(w.radarProxy.getEntities, w.range)
@@ -273,53 +335,75 @@ function radar.init(win)
       w.dirty = true
       return
     end
-    w.entitiesMsg = nil
-    local pos, dirOK = scanDirections(w)
-    w.dirOK = dirOK
-    -- классификация: игроки/мобы (если радар умеет)
-    local players, mobs = {}, {}
-    local okP, pres = pcall(w.radarProxy.getPlayers, w.range)
-    if okP and type(pres) == "table" then
-      for _, e in ipairs(pres) do
-        players[tostring(type(e) == "table" and e.name or e)] = true
-      end
-    end
-    local okM, mres = pcall(w.radarProxy.getMobs, w.range)
-    if okM and type(mres) == "table" then
-      for _, e in ipairs(mres) do
-        mobs[tostring(type(e) == "table" and e.name or e)] = true
-      end
-    end
-    -- позиции: из направлений или по кругу (если направления нет)
     local n = #res
-    w.entityPos = {}
-    local list, names = {}, {}
-    local intruder = nil
+    -- определение "нет питания": Computronics при нехватке энергии
+    -- возвращает ПУСТОЙ список без паузы; после непустого скана
+    -- подряд идущие пустые - признак просевшего питания
+    if n == 0 then
+      w.emptyStreak = w.emptyStreak + 1
+      if w.emptyStreak >= 2 then
+        w.entitiesMsg = NV.loc.t("radar.nopower")
+        w.dirty = true
+        return
+      end
+    else
+      w.emptyStreak = 0
+    end
+    w.entitiesMsg = nil
+    -- классификация игроков: отдельный вызов (0.5с) ТОЛЬКО когда
+    -- изменился состав имён - между такими моментами работает кэш ОЗУ
+    local names = {}
     for i, e in ipairs(res) do
-      local name = tostring(type(e) == "table" and (e.name or "?") or e)
+      names[i] = tostring(type(e) == "table" and (e.name or "?") or e)
+    end
+    local key = table.concat(names, ",")
+    if n > 0 and key ~= w.namesKey then
+      local okP, pres = pcall(w.radarProxy.getPlayers, w.range)
+      if okP and type(pres) == "table" then
+        local ps = {}
+        for _, e in ipairs(pres) do
+          ps[tostring(type(e) == "table" and e.name or e)] = true
+        end
+        w.playerSet = ps
+      end
+      w.namesKey = key
+    end
+    -- позиции: настоящие координаты из ответа радара (если сервер
+    -- отдаёт x/z), иначе раскладка по кругу (onlyOutputDistance=true)
+    local list = {}
+    local entityPos = {}
+    local intruder = nil
+    local hasXY = false
+    for i, e in ipairs(res) do
+      if type(e) == "table" and type(e.x) == "number"
+        and type(e.z) == "number" then
+        hasXY = true
+        break
+      end
+    end
+    w.dirOK = hasXY
+    for i, e in ipairs(res) do
+      local name = names[i]
       local dist = tonumber(type(e) == "table" and e.distance or nil) or 0
       local white = isWhite(w, name)
       local dx, dz
-      local p = pos[name]
-      if p then
-        dx, dz = p.dx or 0, p.dz or 0
-      elseif not dirOK and n > 0 then
+      if hasXY then
+        dx, dz = tonumber(e.x) or 0, tonumber(e.z) or 0
+      else
         local a = (i - 1) * 2 * math.pi / math.max(1, n)
         dx, dz = math.cos(a) * dist, math.sin(a) * dist
-      else
-        dx, dz = 0, dist -- направление неизвестно: на оси
       end
-      w.entityPos[#w.entityPos + 1] =
-        { dx = dx, dz = dz, white = white,
-          kind = white and "wl"
-            or (players[name] and "player")
-            or (mobs[name] and "mob") or "ent" }
+      local kind = white and "wl"
+        or (w.playerSet[name] and "player")
+        or ((n > 0 and not w.playerSet[name]) and "mob" or "ent")
+      entityPos[#entityPos + 1] = { dx = dx, dz = dz, white = white,
+        kind = kind }
       list[#list + 1] = string.format("%-12.12s %5.1f m %s",
         name, dist, white and "[wl]" or "")
-      names[#names + 1] = name
       if not white then intruder = name end
     end
     w.entities = res
+    w.entityPos = entityPos
     w.listEnt.items = list
     w.entNames = names
     if w.listEnt.selected > #list then
@@ -336,126 +420,98 @@ function radar.init(win)
   end
 
   -- ---------- голопроектор ----------
-  local HW, HH, HD = 48, 48, 48
-  local function holoIdx(x, y, z)
-    return x + (y - 1) * HW + (z - 1) * HW * HH
-  end
-
+  -- OC Hologram: 48x48x32 (x,z = 1..48, y = 1..32). tier2: значения
+  -- 0..3 (палитра setPaletteColor), tier1: монохром 0/1.
+  local HW, HH, HD = 48, 32, 48
   local function holoInit(w)
     if not w.holo then return end
-    -- ДВА буфера 48x48x48 в ОЗУ (по 110 тыс. ячеек): текущий кадр и
-    -- отправленный - голограмма обновляется диффом, а не целиком.
-    -- Предзаполнение нулями: постоянный расход ОЗУ вместо мусора GC.
-    w.holoCur, w.holoSent, w.holoOldIdx, w.holoPrevIdx = {}, {}, {}, {}
-    local total = HW * HH * HD
-    for i = 1, total do
-      w.holoCur[i] = 0
-      w.holoSent[i] = 0
-    end
-    -- setRaw есть у двухслойных голограмм OC; проверяем через pcall:
-    -- у proxy OC это функция, у некоторых сборок/моков - callable-объект
-    local okR, hasR = pcall(function() return w.holo.setRaw ~= nil end)
-    w.holoRaw = (okR and hasR == true) or type(w.holo.setRaw) == "function"
+    -- буфер отправленных КОЛОНОК в ОЗУ: [hx*64+hz] = {top, col}
+    w.holoSent = {}
+    local okD, depth = pcall(w.holo.maxDepth)
+    w.holoColor = (okD and tonumber(depth) or 1) >= 2
     pcall(w.holo.setScale, 1)
-    if w.holoRaw then
-      pcall(w.holo.setDepth, 2)
+    if w.holoColor then
       pcall(w.holo.setPaletteColor, 1, 0x37b24d) -- рельеф: зелёный
       pcall(w.holo.setPaletteColor, 2, 0xe03131) -- сущности: красный
+      pcall(w.holo.setPaletteColor, 3, 0x74c0fc) -- белый список: голубой
     end
+    w.holoCap = 96 -- столбцов fill'ов за один проход (лимит 128/вызовов)
   end
   holoInit(win)
 
-  local function holoSend(w, x, y, z, v)
-    if w.holoRaw then
-      pcall(w.holo.setRaw, x, y, z, v)
-    else
-      pcall(w.holo.set, x, y, z, (v or 0) > 0)
+  -- Отправка одного столбца: очистка старого + заливка нового
+  local function holoColumn(w, hx, hz, top, col)
+    if hx < 1 or hx > HW or hz < 1 or hz > HD then return false end
+    local key = hx * 64 + hz
+    local sent = w.holoSent[key]
+    if sent and sent.top == top and sent.col == col then return false end
+    if sent and sent.top > 0 then
+      pcall(w.holo.fill, hx, hz, 1, math.min(HH - 1, sent.top), 0)
     end
+    if top > 0 then
+      local c = col or 1
+      if not w.holoColor then c = 1 end -- монохромный проектор
+      pcall(w.holo.fill, hx, hz, 1, math.min(HH - 1, top), c)
+    end
+    w.holoSent[key] = { top = top, col = col }
+    return true
   end
 
   local function clearHolo(w)
     if not w.holo then return end
-    for _, idx in ipairs(w.holoOldIdx or {}) do
-      local x = (idx - 1) % HW + 1
-      local y = math.floor(((idx - 1) % (HW * HH)) / HW) + 1
-      local z = math.floor((idx - 1) / (HW * HH)) + 1
-      holoSend(w, x, y, z, 0)
-      w.holoSent[idx] = 0
-    end
-    w.holoOldIdx = {}
-  end
-
-  -- Построение кадра голограммы из кэша рельефа + позиции сущностей
-  local function renderHolo(w)
-    if not w.holo or not w.holoOn then return end
-    local cur = w.holoCur
-    local oldIdx = w.holoOldIdx
-    for _, idx in ipairs(oldIdx) do cur[idx] = 0 end
-    local newIdx = {}
-    local function put(x, y, z, v)
-      if x >= 1 and x <= HW and y >= 1 and y <= HH
-        and z >= 1 and z <= HD and v > 0 then
-        local idx = holoIdx(x, y, z)
-        cur[idx] = v
-        newIdx[#newIdx + 1] = idx
+    for key, sent in pairs(w.holoSent or {}) do
+      local hx = math.floor(key / 64)
+      local hz = key % 64
+      if sent.top > 0 then
+        pcall(w.holo.fill, hx, hz, 1, math.min(HH - 1, sent.top), 0)
       end
     end
-    -- рельеф: клетка (xi,zi) -> столбик высотой от твёрдости
-    local sx = HW / w.GW
-    local sz = HD / w.GH
-    for zi = 0, w.GH - 1 do
-      local vals = w.geoVals[zi]
-      if vals then
-        for xi = 1, w.GW do
-          local v = vals[xi]
-          if v > 0.2 then
-            local hx = math.floor((xi - 1) * sx) + 1
-            local hz = math.floor(zi * sz) + 1
-            local hy = math.floor(math.min(v, 9) * 5)
-            if hy < 1 then hy = 1 end
-            if hy > HD - 2 then hy = HD - 2 end
-            put(hx, hy, hz, 1)
-            put(hx, hy - 1, hz, 1)
+    w.holoSent = {}
+  end
+
+  -- Построение кадра голограммы из кэша рельефа + позиции сущностей.
+  -- Дифф по столбцам: за проход не более holoCap fill-пар, остаток -
+  -- в следующий тик (список хвоста хранится в ОЗУ).
+  local function renderHolo(w)
+    if not w.holo or not w.holoOn then return end
+    local jobs = w.holoJobs
+    if not jobs then
+      jobs = {}
+      -- рельеф: клетка (xi,zi) -> столбик высотой от уровня поверхности
+      local sx = HW / w.GW
+      local sz = HD / w.GH
+      for zi = 0, w.GH - 1 do
+        local hh = w.geoH[zi]
+        if hh then
+          for xi = 1, w.GW do
+            local L = hh[xi]
+            if L then
+              local hx = math.floor((xi - 1) * sx) + 1
+              local hz = math.floor(zi * sz) + 1
+              local top = math.max(2, math.min(HH - 2, L * 3))
+              jobs[#jobs + 1] = { hx, hz, top, 1 }
+            end
           end
         end
       end
-    end
-    -- сущности: столбы от рельефа до верха (красный, белый список - микс)
-    for _, ep in ipairs(w.entityPos) do
-      local hx = math.floor(HW / 2 + ep.dx * sx)
-      local hz = math.floor(HD / 2 + ep.dz * sz)
-      if hx >= 1 and hx <= HW and hz >= 1 and hz <= HD then
-        local v = ep.white and 3 or 2
-        for y = 1, HH - 1 do put(hx, y, hz, v) end
+      -- сущности: столбы от земли до верха (красный, белый список -
+      -- голубой); масштаб: радиус радара -> 20 вокселей от центра
+      local scale = 20 / math.max(1, w.range)
+      for _, ep in ipairs(w.entityPos) do
+        local hx = math.floor(HW / 2 + ep.dx * scale + 0.5)
+        local hz = math.floor(HD / 2 + ep.dz * scale + 0.5)
+        if hx >= 1 and hx <= HW and hz >= 1 and hz <= HD then
+          jobs[#jobs + 1] = { hx, hz, HH - 2, ep.white and 3 or 2 }
+        end
       end
+      w.holoJobs = jobs
     end
-    w.holoOldIdx = newIdx
-    -- дифф: сравниваем с отправленным кадром, шлём только изменения
-    local sent = w.holoSent
-    local calls = 0
-    for _, idx in ipairs(newIdx) do
-      if cur[idx] ~= sent[idx] then
-        local x = (idx - 1) % HW + 1
-        local y = math.floor(((idx - 1) % (HW * HH)) / HW) + 1
-        local z = math.floor((idx - 1) / (HW * HH)) + 1
-        holoSend(w, x, y, z, cur[idx])
-        sent[idx] = cur[idx]
-        calls = calls + 1
-        if calls >= 400 then break end -- остаток - в следующий тик
-      end
+    local done = 0
+    while #jobs > 0 and done < (w.holoCap or 96) do
+      local j = table.remove(jobs, 1)
+      if holoColumn(w, j[1], j[2], j[3], j[4]) then done = done + 1 end
     end
-    -- исчезнувшие воксели (были в прошлом кадре, пропали из нового)
-    for _, idx in ipairs(oldIdx) do
-      if cur[idx] == 0 and sent[idx] ~= 0 and sent[idx] ~= nil then
-        local x = (idx - 1) % HW + 1
-        local y = math.floor(((idx - 1) % (HW * HH)) / HW) + 1
-        local z = math.floor((idx - 1) / (HW * HH)) + 1
-        holoSend(w, x, y, z, 0)
-        sent[idx] = 0
-        calls = calls + 1
-        if calls >= 600 then break end
-      end
-    end
+    if #jobs == 0 then w.holoJobs = nil end
   end
 
   -- маркер на экранной карте из смещения в блоках
@@ -471,6 +527,7 @@ function radar.init(win)
 
   -- ---------- обработка мыши ----------
   win.onMouse = function(w, typ, x, y)
+    w.lastMouse = computer.uptime()
     if typ ~= "touch" and typ ~= "drag" then return end
     -- 1) тулбар
     if y == 1 then
@@ -560,27 +617,29 @@ function radar.init(win)
   -- ---------- тик ----------
   win.onTick = function(w)
     local now = computer.uptime()
-    -- скан сущностей: раз в cfg.radarScan секунд (не каждый тик!)
-    if w.radarProxy and now >= (w.nextScan or 0) then
+    -- скан сущностей: раз в cfg.radarScan секунд, ОДИН блокирующий
+    -- вызов (аппаратная пауза 0.5с). Пока пользователь активно
+    -- работает мышью, скан откладывается - перетаскивание без фризов.
+    if w.radarProxy and now >= (w.nextScan or 0)
+      and now - (w.lastMouse or 0) > 1.2 then
       local iv = tonumber(NV.cfg.radarScan) or 2
-      if iv < 0.5 then iv = 0.5 end
+      if iv < 1 then iv = 1 end
       w.nextScan = now + iv
       scanEntities(w)
     end
-    -- рельеф: одна строка за тик (кэш карты в ОЗУ); очередь
-    -- автоматически пополняется раз в GEO_REFRESH секунд - карта живая
+    -- рельеф: одна СТРОКА за тик (4 скана полос, кэш карты в ОЗУ);
+    -- очередь пополняется раз в GEO_REFRESH секунд - карта живая
     if w.geo and #w.geoQueue == 0 and now >= (w.nextGeoFill or 0) then
       w.nextGeoFill = now + GEO_REFRESH
       for zi = 0, w.GH - 1 do w.geoQueue[#w.geoQueue + 1] = zi end
     end
     if w.geo and #w.geoQueue > 0 and now >= (w.nextGeo or 0) then
-      w.nextGeo = now + 0.15
+      w.nextGeo = now + GEO_ROW_RATE
       scanGeoRow(w, table.remove(w.geoQueue, 1))
     end
-    -- голограмма: перестраиваем после новых данных
+    -- голограмма: дифф по столбцам после новых данных
     if w.holo and w.holoOn then
-      if w.holoNeed or now >= (w.nextHolo or 0) then
-        w.nextHolo = now + 1.0
+      if w.holoNeed or w.holoJobs then
         w.holoNeed = false
         renderHolo(w)
       end
@@ -599,6 +658,7 @@ function radar.init(win)
   end
 
   win.onClose = function(w)
+    saveMapSnapshot(w)
     if w.alarmActive then sirenStop() end
     if w.holo and w.holoOn then clearHolo(w) end
     if w.sirenTimer then pcall(NV.kern.cancelTimer, w.sirenTimer) end
@@ -641,7 +701,10 @@ function radar.init(win)
     -- заголовок карты
     local mapCap = NV.loc.t("radar.map") .. " " .. w.GW .. "x" .. w.GH
     cv:put(w.MAPX + 1, 3, mapCap, T2.dimTx, alarmBg)
-    if w.dirOK then
+    if w.geoNote then
+      cv:put(w.MAPX + U2.len(mapCap) + 3, 3,
+        U2.sub(w.geoNote, 1, 24), T2.err, alarmBg)
+    elseif w.dirOK then
       cv:put(w.MAPX + U2.len(mapCap) + 3, 3,
         NV.loc.t("radar.dirmode"), T2.dimTx, alarmBg)
     else
@@ -703,6 +766,8 @@ function radar.init(win)
       math.floor((computer.totalMemory() - computer.freeMemory()) / 1024))
   end
 
+  -- снимок карты из прошлой сессии (если размер совпал) - карта сразу
+  loadMapSnapshot(win)
   -- первый скан сразу
   scanEntities(win)
   win.dirty = true
