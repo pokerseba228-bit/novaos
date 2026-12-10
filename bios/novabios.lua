@@ -1,5 +1,6 @@
 -- NovaBIOS 1.0.0 <=4096
 local NB = "BOOTSTRAP_URL_HERE"
+_G.NBT0=computer.uptime()
 local I = component.invoke
 local function C(a,m,...)local ok,r=pcall(I,a,m,...)if ok then return r end return nil,r end
 local G,gx,gy,gw,gh=nil,1,1
